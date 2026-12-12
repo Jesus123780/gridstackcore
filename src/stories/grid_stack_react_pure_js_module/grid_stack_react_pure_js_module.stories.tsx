@@ -2,7 +2,8 @@
 import React from 'react'
 import type { GridItem } from './types/types'
 import GridStack from './components/GridStack/GridStack'
-import { type Meta, type StoryObj } from '@storybook/react'
+import type { Meta, StoryObj } from '@storybook/react-vite'
+import { collisionModeType, dragModeType, overlayAnchorType } from './types/useGrid.types'
 
 // --- Componente Card mejorado
 interface CardProps {
@@ -70,30 +71,58 @@ const SAMPLE_ITEMS: GridItem[] = [
 const meta = {
   title: 'organisms/GridStack',
   component: GridStack,
+  tags: ['autodocs'],
   parameters: {
+    layout: 'padded',
     docs: {
       description: {
-        component: 'GridStack — grid interactivo con drag/resize, animaciones FLIP y overlay drag.',
+        component: [
+          'GridStack — grid interactivo con drag, resize, colisiones y zona de eliminación.',
+          '',
+          'El elemento arrastrado sigue al puntero sin renderizar React por frame; React solo',
+          'renderiza cuando cambia la celda destino, y solo los widgets cuya caja cambió.',
+          'Al soltar, el widget viaja animado hasta su celda.',
+          '',
+          '```tsx',
+          "import { GridStack } from 'gridstackcore'",
+          "import 'gridstackcore/styles'",
+          '',
+          '<GridStack items={items} componentMap={map} onLayoutChange={save} removable onRemove={remove} />',
+          '```',
+        ].join('\n'),
       },
     },
   },
   argTypes: {
     dragMode: {
       control: { type: 'select' },
-      options: ['overlay', 'move', 'ghost'],
+      options: Object.values(dragModeType),
       description: 'Modo de drag',
       table: { defaultValue: { summary: 'overlay' } },
     },
     collisionMode: {
       control: { type: 'select' },
-      options: ['push', 'none'],
-      description: 'Estrategia de colisión',
+      options: Object.values(collisionModeType),
+      description: 'Estrategia de colisión: `push` empuja hacia abajo (el colisionado sube al hueco si cabe), `swap` intercambia, `none` permite solape.',
       table: { defaultValue: { summary: 'push' } },
+    },
+    overlayAnchor: {
+      control: { type: 'select' },
+      options: Object.values(overlayAnchorType),
+      description: 'Punto del widget que queda bajo el puntero',
+      table: { defaultValue: { summary: 'grab' } },
+    },
+    removable: {
+      control: 'boolean',
+      description: 'Muestra una zona de eliminación al arrastrar',
     },
     items: {
       control: 'object',
       description: 'Items del grid',
     },
+    componentMap: { control: false },
+    onLayoutChange: { action: 'layoutChange' },
+    onRemove: { action: 'remove' },
   },
 } satisfies Meta<typeof GridStack>
 
@@ -110,16 +139,15 @@ export const Primary: Story = {
     rowHeight: 90,
     margin: [12, 12],
     containerPadding: [12, 12],
-    onLayoutChange: (layout: GridItem[]) => console.log('Layout changed:', layout),
 
     /* snap / magnetismo */
     snapEnabled: false,
     snapThreshold: 0, // Pequeño para movimientos fluidos
 
     /* interacción */
-    dragMode: 'overlay',
-    collisionMode: 'push',
-    overlayAnchor: 'grab',
+    dragMode: dragModeType.overlay,
+    collisionMode: collisionModeType.push,
+    overlayAnchor: overlayAnchorType.grab,
     dragThrottleMs: 0,
     allowOverlapDuringDrag: false,
     animateOnDrop: true,
@@ -133,9 +161,6 @@ export const Primary: Story = {
 
     /* animación - configuración optimizada para suavidad */
     animation: { duration: 380, easing: 'cubic-bezier(0.18, 0.89, 0.32, 1.28)' }, // Spring easing suave
-
-    /* soft displacement - controla la suavidad del empuje */
-    softDisplacementStrength: 0.94, // 0.9-0.97 recomendado
 
     /* roll animation - rotación 3D sutil al empujar */
     enableRollOnPush: false, // Deshabilitado para movimiento más limpio
@@ -151,9 +176,6 @@ export const Primary: Story = {
 
     /* sticky compaction */
     sticky: false,
-    animation: { duration: 380, easing: 'cubic-bezier(0.18, 0.89, 0.32, 1.28)' },
-    softDisplacementStrength: 0.94,
-    enableHitOnPush: true,
   },
 }
 
@@ -171,9 +193,9 @@ export const SecondarySticky: Story = {
     showGrid: true,
 
     /* interacción */
-    dragMode: 'overlay',
-    collisionMode: 'push',
-    overlayAnchor: 'grab',
+    dragMode: dragModeType.overlay,
+    collisionMode: collisionModeType.push,
+    overlayAnchor: overlayAnchorType.grab,
     isDraggable: true,
     isResizable: true,
     preventCollision: true,
@@ -185,9 +207,6 @@ export const SecondarySticky: Story = {
 
     /* animación optimizada con bounce spring */
     animation: { duration: 420, easing: 'cubic-bezier(0.34, 1.56, 0.64, 1)' }, // Bounce spring
-
-    /* soft displacement */
-    softDisplacementStrength: 0.96, // Más suave para sticky mode
 
     /* roll animation - rotación 3D visible */
     enableRollOnPush: true,
@@ -219,9 +238,9 @@ export const UltraSmooth: Story = {
     radio: 18,
     showGrid: true,
 
-    dragMode: 'overlay',
-    collisionMode: 'push',
-    overlayAnchor: 'grab',
+    dragMode: dragModeType.overlay,
+    collisionMode: collisionModeType.push,
+    overlayAnchor: overlayAnchorType.grab,
     isDraggable: true,
     isResizable: true,
     preventCollision: true,
@@ -233,7 +252,6 @@ export const UltraSmooth: Story = {
     animation: { duration: 480, easing: 'cubic-bezier(0.18, 0.89, 0.32, 1.28)' },
 
     /* Displacement máximo (0.9-0.97) - más suave */
-    softDisplacementStrength: 0.97,
 
     /* Roll animation activado con valores altos */
     enableRollOnPush: true,
@@ -270,15 +288,14 @@ export const CollisionSwap: Story = {
     isResizable: true,
     preventCollision: true,
 
-    dragMode: 'overlay',
-    collisionMode: 'swap',
-    overlayAnchor: 'grab',
+    dragMode: dragModeType.overlay,
+    collisionMode: collisionModeType.swap,
+    overlayAnchor: overlayAnchorType.grab,
     snapEnabled: true,
     snapThreshold: 8,
     sticky: false,
 
     animation: { duration: 320, easing: 'cubic-bezier(0.25, 1, 0.5, 1)' },
-    softDisplacementStrength: 0.92,
     enableRollOnPush: false,
     enableHitOnPush: false,
   },
@@ -301,9 +318,9 @@ export const CollisionNone: Story = {
     isResizable: true,
     preventCollision: false,
 
-    dragMode: 'overlay',
-    collisionMode: 'none',
-    overlayAnchor: 'grab',
+    dragMode: dragModeType.overlay,
+    collisionMode: collisionModeType.none,
+    overlayAnchor: overlayAnchorType.grab,
     snapEnabled: true,
     snapThreshold: 8,
     sticky: false,
@@ -331,15 +348,14 @@ export const DragModeReal: Story = {
     isResizable: true,
     preventCollision: true,
 
-    dragMode: 'real',
-    collisionMode: 'push',
-    overlayAnchor: 'grab',
+    dragMode: dragModeType.real,
+    collisionMode: collisionModeType.push,
+    overlayAnchor: overlayAnchorType.grab,
     snapEnabled: true,
     snapThreshold: 12,
     sticky: false,
 
     animation: { duration: 340, easing: 'cubic-bezier(0.18, 0.89, 0.32, 1.28)' },
-    softDisplacementStrength: 0.94,
     enableRollOnPush: true,
     rollAngleMax: 6,
     rollDuration: 300,
@@ -368,15 +384,14 @@ export const DragModePreview: Story = {
     isResizable: true,
     preventCollision: true,
 
-    dragMode: 'preview',
-    collisionMode: 'push',
-    overlayAnchor: 'center',
+    dragMode: dragModeType.preview,
+    collisionMode: collisionModeType.push,
+    overlayAnchor: overlayAnchorType.center,
     snapEnabled: true,
     snapThreshold: 12,
     sticky: false,
 
     animation: { duration: 380, easing: 'cubic-bezier(0.18, 0.89, 0.32, 1.28)' },
-    softDisplacementStrength: 0.94,
     enableRollOnPush: false,
     enableHitOnPush: false,
   },
@@ -399,15 +414,14 @@ export const OverlayAnchorPointer: Story = {
     isResizable: true,
     preventCollision: true,
 
-    dragMode: 'overlay',
-    collisionMode: 'push',
-    overlayAnchor: 'pointer',
+    dragMode: dragModeType.overlay,
+    collisionMode: collisionModeType.push,
+    overlayAnchor: overlayAnchorType.pointer,
     snapEnabled: true,
     snapThreshold: 8,
     sticky: false,
 
     animation: { duration: 360, easing: 'cubic-bezier(0.25, 1, 0.5, 1)' },
-    softDisplacementStrength: 0.94,
     enableRollOnPush: true,
     rollAngleMax: 8,
     rollDuration: 320,
@@ -436,15 +450,14 @@ export const OverlayAnchorCenter: Story = {
     isResizable: true,
     preventCollision: true,
 
-    dragMode: 'overlay',
-    collisionMode: 'push',
-    overlayAnchor: 'center',
+    dragMode: dragModeType.overlay,
+    collisionMode: collisionModeType.push,
+    overlayAnchor: overlayAnchorType.center,
     snapEnabled: true,
     snapThreshold: 8,
     sticky: false,
 
     animation: { duration: 360, easing: 'cubic-bezier(0.25, 1, 0.5, 1)' },
-    softDisplacementStrength: 0.94,
     enableRollOnPush: false,
     enableHitOnPush: true,
     hitMultiplier: 1.08,
@@ -478,15 +491,14 @@ export const StaticItems: Story = {
     isResizable: true,
     preventCollision: true,
 
-    dragMode: 'overlay',
-    collisionMode: 'push',
-    overlayAnchor: 'grab',
+    dragMode: dragModeType.overlay,
+    collisionMode: collisionModeType.push,
+    overlayAnchor: overlayAnchorType.grab,
     snapEnabled: true,
     snapThreshold: 8,
     sticky: false,
 
     animation: { duration: 380, easing: 'cubic-bezier(0.18, 0.89, 0.32, 1.28)' },
-    softDisplacementStrength: 0.94,
     enableRollOnPush: true,
     rollAngleMax: 6,
     rollDuration: 320,
@@ -515,8 +527,8 @@ export const ReadOnly: Story = {
     isResizable: false,
     preventCollision: true,
 
-    dragMode: 'overlay',
-    collisionMode: 'push',
+    dragMode: dragModeType.overlay,
+    collisionMode: collisionModeType.push,
     animation: { duration: 300, easing: 'ease' },
   },
 }
@@ -570,15 +582,14 @@ export const DenseGrid: Story = {
     isResizable: true,
     preventCollision: true,
 
-    dragMode: 'overlay',
-    collisionMode: 'push',
-    overlayAnchor: 'grab',
+    dragMode: dragModeType.overlay,
+    collisionMode: collisionModeType.push,
+    overlayAnchor: overlayAnchorType.grab,
     snapEnabled: true,
     snapThreshold: 6,
     sticky: true,
 
     animation: { duration: 300, easing: 'cubic-bezier(0.25, 1, 0.5, 1)' },
-    softDisplacementStrength: 0.93,
     enableRollOnPush: true,
     rollAngleMax: 5,
     rollDuration: 280,
@@ -607,15 +618,14 @@ export const NoAnimations: Story = {
     isResizable: true,
     preventCollision: true,
 
-    dragMode: 'overlay',
-    collisionMode: 'push',
-    overlayAnchor: 'grab',
+    dragMode: dragModeType.overlay,
+    collisionMode: collisionModeType.push,
+    overlayAnchor: overlayAnchorType.grab,
     snapEnabled: true,
     snapThreshold: 12,
     sticky: false,
 
     animation: { duration: 0, easing: 'linear' },
-    softDisplacementStrength: 0,
     enableRollOnPush: false,
     enableHitOnPush: false,
   },
@@ -644,15 +654,14 @@ export const SixColumns: Story = {
     isResizable: true,
     preventCollision: true,
 
-    dragMode: 'overlay',
-    collisionMode: 'push',
-    overlayAnchor: 'grab',
+    dragMode: dragModeType.overlay,
+    collisionMode: collisionModeType.push,
+    overlayAnchor: overlayAnchorType.grab,
     snapEnabled: true,
     snapThreshold: 10,
     sticky: false,
 
     animation: { duration: 380, easing: 'cubic-bezier(0.18, 0.89, 0.32, 1.28)' },
-    softDisplacementStrength: 0.94,
     enableRollOnPush: true,
     rollAngleMax: 8,
     rollDuration: 320,
@@ -681,15 +690,14 @@ export const LargeMargins: Story = {
     isResizable: true,
     preventCollision: true,
 
-    dragMode: 'overlay',
-    collisionMode: 'push',
-    overlayAnchor: 'grab',
+    dragMode: dragModeType.overlay,
+    collisionMode: collisionModeType.push,
+    overlayAnchor: overlayAnchorType.grab,
     snapEnabled: true,
     snapThreshold: 12,
     sticky: false,
 
     animation: { duration: 420, easing: 'cubic-bezier(0.34, 1.56, 0.64, 1)' },
-    softDisplacementStrength: 0.95,
     enableRollOnPush: false,
     enableHitOnPush: true,
     hitMultiplier: 1.08,
@@ -715,15 +723,14 @@ export const ZeroMargins: Story = {
     isResizable: true,
     preventCollision: true,
 
-    dragMode: 'overlay',
-    collisionMode: 'push',
-    overlayAnchor: 'grab',
+    dragMode: dragModeType.overlay,
+    collisionMode: collisionModeType.push,
+    overlayAnchor: overlayAnchorType.grab,
     snapEnabled: true,
     snapThreshold: 12,
     sticky: false,
 
     animation: { duration: 320, easing: 'ease-in-out' },
-    softDisplacementStrength: 0.90,
     enableRollOnPush: false,
     enableHitOnPush: false,
   },
@@ -746,14 +753,13 @@ export const ResizeOnly: Story = {
     isResizable: true,
     preventCollision: true,
 
-    dragMode: 'overlay',
-    collisionMode: 'push',
+    dragMode: dragModeType.overlay,
+    collisionMode: collisionModeType.push,
     snapEnabled: true,
     snapThreshold: 8,
     sticky: false,
 
     animation: { duration: 340, easing: 'cubic-bezier(0.25, 1, 0.5, 1)' },
-    softDisplacementStrength: 0.94,
     enableRollOnPush: false,
     enableHitOnPush: true,
     hitMultiplier: 1.06,
@@ -763,7 +769,8 @@ export const ResizeOnly: Story = {
 }
 
 /**
- * Collision mode: push-first — empuja primero, luego permite overlap si no hay espacio.
+ * Collision mode: push-first — se comporta como push: empuja hacia abajo y, si el
+ * colisionado cabe en el hueco que dejó el widget, sube a ocuparlo.
  */
 export const CollisionPushFirst: Story = {
   render: (args) => <GridStack {...args} componentMap={COMPONENT_MAP} />,
@@ -779,15 +786,14 @@ export const CollisionPushFirst: Story = {
     isResizable: true,
     preventCollision: true,
 
-    dragMode: 'overlay',
-    collisionMode: 'push-first',
-    overlayAnchor: 'grab',
+    dragMode: dragModeType.overlay,
+    collisionMode: collisionModeType['push-first'],
+    overlayAnchor: overlayAnchorType.grab,
     snapEnabled: true,
     snapThreshold: 10,
     sticky: false,
 
     animation: { duration: 360, easing: 'cubic-bezier(0.18, 0.89, 0.32, 1.28)' },
-    softDisplacementStrength: 0.94,
     enableRollOnPush: true,
     rollAngleMax: 6,
     rollDuration: 320,
@@ -818,9 +824,9 @@ export const SingleWidget: Story = {
     isResizable: true,
     preventCollision: true,
 
-    dragMode: 'overlay',
-    collisionMode: 'push',
-    overlayAnchor: 'grab',
+    dragMode: dragModeType.overlay,
+    collisionMode: collisionModeType.push,
+    overlayAnchor: overlayAnchorType.grab,
     snapEnabled: true,
     snapThreshold: 12,
     sticky: false,
@@ -846,16 +852,15 @@ export const AllowOverlap: Story = {
     isResizable: true,
     preventCollision: false,
 
-    dragMode: 'overlay',
-    collisionMode: 'push',
-    overlayAnchor: 'grab',
+    dragMode: dragModeType.overlay,
+    collisionMode: collisionModeType.push,
+    overlayAnchor: overlayAnchorType.grab,
     allowOverlapDuringDrag: true,
     snapEnabled: true,
     snapThreshold: 8,
     sticky: false,
 
     animation: { duration: 360, easing: 'cubic-bezier(0.25, 1, 0.5, 1)' },
-    softDisplacementStrength: 0.92,
     enableRollOnPush: false,
     enableHitOnPush: false,
   },
@@ -883,15 +888,14 @@ export const TallRows: Story = {
     isResizable: true,
     preventCollision: true,
 
-    dragMode: 'overlay',
-    collisionMode: 'push',
-    overlayAnchor: 'grab',
+    dragMode: dragModeType.overlay,
+    collisionMode: collisionModeType.push,
+    overlayAnchor: overlayAnchorType.grab,
     snapEnabled: true,
     snapThreshold: 12,
     sticky: false,
 
     animation: { duration: 420, easing: 'cubic-bezier(0.34, 1.56, 0.64, 1)' },
-    softDisplacementStrength: 0.95,
     enableRollOnPush: true,
     rollAngleMax: 10,
     rollDuration: 380,
@@ -900,5 +904,78 @@ export const TallRows: Story = {
     hitMultiplier: 1.08,
     hitDuration: 180,
     hitThresholdPx: 8,
+  },
+}
+/**
+ * Zona de eliminación — arrastra un widget a la zona inferior para quitarlo
+ * (como el "trash" de gridstack.js). `onRemove` recibe el item; devolver `false` lo conserva.
+ */
+const RemovableDemo = (args: React.ComponentProps<typeof GridStack>) => {
+  const [items, setItems] = React.useState<GridItem[]>(SAMPLE_ITEMS)
+  return (
+    <GridStack
+      {...args}
+      items={items}
+      componentMap={COMPONENT_MAP}
+      removable
+      removeZoneLabel="Suelta aquí para eliminar"
+      onLayoutChange={(layout) => {
+        args.onLayoutChange?.(layout)
+        setItems((prev) => prev.map((it) => ({ ...it, ...layout.find((l) => l.i === it.i) })))
+      }}
+      onRemove={(item) => {
+        args.onRemove?.(item)
+        setItems((prev) => prev.filter((it) => it.i !== item.i))
+      }}
+    />
+  )
+}
+
+export const RemoveZone: Story = {
+  render: (args) => <RemovableDemo {...args} />,
+  args: {
+    items: SAMPLE_ITEMS,
+    cols: 12,
+    rowHeight: 90,
+    margin: [12, 12],
+    containerPadding: [12, 12],
+    radio: 14,
+    showGrid: true,
+    collisionMode: collisionModeType.push,
+    animation: { duration: 320, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' },
+  },
+}
+
+/**
+ * Muchos widgets — 120 widgets para comprobar fluidez y renders con layouts grandes.
+ */
+const MANY_ITEMS: GridItem[] = Array.from({ length: 120 }, (_, i) => ({
+  i: `m${i}`,
+  id: `m${i}`,
+  x: (i % 6) * 2,
+  y: Math.floor(i / 6) * 2,
+  w: 2,
+  h: 2,
+  component: { title: String(i + 1) },
+}))
+
+const PALETTE = ['#6366f1', '#ec4899', '#14b8a6', '#f59e0b', '#10b981', '#3b82f6', '#8b5cf6', '#ef4444']
+const MANY_COMPONENT_MAP: Record<string, React.ComponentType<any>> = Object.fromEntries(
+  MANY_ITEMS.map((it, i) => [it.i, (p: any) => <Card {...p} color={PALETTE[i % PALETTE.length]} />]),
+)
+
+export const ManyWidgets: Story = {
+  render: (args) => <GridStack {...args} componentMap={MANY_COMPONENT_MAP} />,
+  args: {
+    items: MANY_ITEMS,
+    cols: 12,
+    rowHeight: 48,
+    margin: [8, 8],
+    containerPadding: [8, 8],
+    radio: 10,
+    showGrid: true,
+    collisionMode: collisionModeType.push,
+    sticky: true,
+    animation: { duration: 260, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' },
   },
 }

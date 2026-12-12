@@ -88,6 +88,18 @@ export interface GridStackProps {
   hitThresholdPx?: number;
   sticky?: boolean;
   dragOverlayOffset?: { x: number; y: number };
+  /** Shows a remove zone while dragging; dropping an item on it removes the item. */
+  removable?: boolean;
+  /** Called with the removed item (as given in `items`). Return `false` to keep it. */
+  onRemove?: (item: GridItem) => boolean | void;
+  /** Content of the built-in remove zone. */
+  removeZoneLabel?: React.ReactNode;
+  /** External element that also works as a remove zone (like gridstack's trash). */
+  removeZoneRef?: React.RefObject<HTMLElement | null>;
+  /** Called when a drag or resize starts. */
+  onDragStart?: (item: GridItem) => void;
+  /** Called when a drag or resize ends, with the resulting layout. */
+  onDragStop?: (item: GridItem, layout: GridItem[]) => void;
 }
 
 // ─── Style Result ────────────────────────────────────────────────────────────
@@ -228,6 +240,36 @@ export declare const InitialAnimationValue: {
 // ─── Utilities ───────────────────────────────────────────────────────────────
 
 export declare function getGlobalStyle(token: string): string;
+
+// ─── Placement ───────────────────────────────────────────────────────────────
+
+export interface PlaceNewComponentOptions {
+  /** BFS depth for the free-slot search. Default 20. */
+  maxDepth?: number;
+  /** Row scan limit for the row-major fallback. Default 50. */
+  maxRows?: number;
+  /** If true, a duplicated id is an error instead of being auto-renamed. Default false. */
+  forceId?: boolean;
+}
+
+export interface PlaceResult {
+  success: boolean;
+  /** New deduped layout; the input layout is never mutated. */
+  layout: GridItem[];
+  /** Node as inserted (null on failure). */
+  placedNode: GridItem | null;
+  error: string | null;
+}
+
+/** Node to place: only `w` and `h` are required; `x`/`y` act as a position hint. */
+export type PlaceNodeInput = Partial<GridItem> & Pick<GridItem, 'w' | 'h'>;
+
+export declare function placeNewComponent(
+  baseLayout: GridItem[],
+  node: PlaceNodeInput,
+  cols?: number,
+  opts?: PlaceNewComponentOptions
+): PlaceResult;
 
 // ─── Main Exports ────────────────────────────────────────────────────────────
 

@@ -7,7 +7,7 @@
 import React, { useMemo } from 'react';
 import styles from './DropIndicator.module.css'; // optional: you can fallback to inline style
 import { getGlobalStyle } from '../../../../../helpers';
-import { GridItem } from '../../types/types';
+import type { GridItem } from '../../types/types';
 
 interface DropIndicatorProps {
   radio: number;

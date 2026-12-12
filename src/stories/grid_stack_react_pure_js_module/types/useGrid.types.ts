@@ -1,5 +1,5 @@
-import { Corner } from '../utils/constants';
-import { GridItem } from './types'
+import type { Corner } from '../utils/constants';
+import type { GridItem } from './types'
 
 export enum overlayAnchorType {
   'grab' = 'grab',

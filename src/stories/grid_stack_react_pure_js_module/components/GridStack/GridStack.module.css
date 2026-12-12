@@ -1,5 +1,7 @@
 /* ======================================================
-   GridStack – Production Motion System (Tokenized)
+   GridStack – motion system
+   Positions are driven by transform; only transform, width, height,
+   opacity and box-shadow ever animate (compositor-friendly).
    ====================================================== */
 
 /* =============================
@@ -10,49 +12,36 @@
   position: relative;
   width: 100%;
   background: var(--color-background-white);
-  overflow: hidden;
 
-  /* Grid measurements (overridden dynamically from JS) */
+  /* Grid measurements (set from JS) */
   --gs-cell-w: 50px;
   --gs-cell-h: 50px;
   --gs-offset-x: 0px;
   --gs-offset-y: 0px;
 }
 
-/* Grid background aligned with JS-calculated cells */
+/* Background grid aligned with the JS cell math */
 .container.showGrid::before {
   content: "";
   position: absolute;
   inset: 0;
   pointer-events: none;
-  z-index: var(--z-index-0);
+  z-index: 0;
 
-  --cell-w: var(--gs-cell-w, 50px);
-  --cell-h: var(--gs-cell-h, 50px);
-  --offset-x: var(--gs-offset-x, 0px);
-  --offset-y: var(--gs-offset-y, 0px);
-
-  --grid-color: rgba(40, 40, 40, 0.04);
+  --grid-color: rgba(40, 40, 40, 0.05);
   --grid-line: var(--border-width-xs, 1px);
 
   background-image:
     linear-gradient(to right, var(--grid-color) var(--grid-line), transparent var(--grid-line)),
     linear-gradient(to bottom, var(--grid-color) var(--grid-line), transparent var(--grid-line));
-
-  background-size: var(--cell-w) var(--cell-h);
-  background-position: var(--offset-x) var(--offset-y);
-  background-repeat: repeat;
-  opacity: var(--opacity-100, 1);
+  background-size: var(--gs-cell-w) var(--gs-cell-h);
+  background-position: var(--gs-offset-x) var(--gs-offset-y);
 }
 
 .grid {
   position: relative;
   width: 100%;
-  z-index: var(--z-index-10, 10);
-}
-
-.grid.gridDragging {
-  pointer-events: none;
+  z-index: 1;
 }
 
 /* =============================
@@ -61,209 +50,237 @@
 
 .gridItem {
   position: absolute;
+  top: 0;
+  left: 0;
+  box-sizing: border-box;
+  z-index: 2;
   background: var(--color-background-white);
-  overflow: hidden;
-
   border: var(--border-width-xs, 1px) solid var(--color-neutral-gray, rgba(0, 0, 0, 0.06));
   box-shadow: var(--box-shadow-xs, 0 1px 4px rgba(0, 0, 0, 0.06));
+  overflow: hidden;
+  contain: layout style;
+  backface-visibility: hidden;
+  animation: gs-enter 220ms ease-out both;
+}
 
-  transform-origin: 0 0;
-  will-change: transform, opacity;
-
-  transition:
-    box-shadow 180ms ease,
-    opacity 180ms ease;
-
+.draggable {
+  cursor: grab;
   touch-action: none;
 }
 
 .static {
-  opacity: var(--opacity-75, 0.75);
-  pointer-events: none;
+  opacity: var(--opacity-75, 0.85);
+  cursor: default;
 }
 
-.draggingItem {
-  opacity: 0;
+/* The element itself follows the pointer while dragging */
+.dragging {
+  z-index: 1000;
+  cursor: grabbing;
+  will-change: transform;
+  scale: 1.02;
+  box-shadow: 0 18px 40px rgba(15, 23, 42, 0.18), 0 4px 12px rgba(15, 23, 42, 0.08);
+}
+
+.dragging .gridItemInner {
+  opacity: 0.96;
+}
+
+.resizing {
+  z-index: 1000;
+  will-change: transform, width, height;
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.14);
+}
+
+/* Released item travelling to its slot */
+.settling {
+  z-index: 900;
+  will-change: transform, width, height;
+}
+
+.overTrash .gridItemInner {
+  scale: 0.92;
+  opacity: 0.55;
+  filter: grayscale(0.6);
+}
+
+.removing {
+  z-index: 1000;
   pointer-events: none;
-  transition: none !important;
 }
 
 /* =============================
-   INNER WRAPPER (FLIP ENGINE)
+   INNER WRAPPER
    ============================= */
 
 .gridItemInner {
+  position: relative;
   width: 100%;
   height: 100%;
   display: flex;
   flex-direction: column;
-  backface-visibility: hidden;
-  transform: none !important;
-  transition: none !important;
-  animation: none !important;
-  will-change: auto !important;
+  overflow: hidden;
+  background: inherit;
+  transform-origin: 50% 50%;
+  transition:
+    scale 180ms ease,
+    opacity 180ms ease,
+    filter 180ms ease;
 }
-
-.gridItemInner.gs-animating,
-.gridItemInner.gs-animating * {
-  transition: none !important;
-  animation: none !important;
-  pointer-events: none;
-  user-select: none;
-}
-
-.gridItemInner .gs-animating {
-  opacity: 0.99;
-}
-
-
-/* =============================
-   PREVIEW STATES
-   ============================= */
-
-.previewMoving {
-  z-index: var(--z-index-50, 50);
-}
-
-.previewReverting {
-  z-index: var(--z-index-40, 40);
-  box-shadow: var(--box-shadow-sm, 0 4px 14px rgba(0, 0, 0, 0.06));
-}
-
-@keyframes gs-drop-glow {
-  0% {
-    box-shadow: 0 0 0 rgba(0, 98, 255, 0);
-  }
-
-  50% {
-    box-shadow: 0 0 0 4px var(--color-background-secondary-light, rgba(0, 98, 255, 0.12));
-  }
-
-  100% {
-    box-shadow: var(--box-shadow-xs, 0 1px 4px rgba(0, 0, 0, 0.06));
-  }
-}
-
-/* =============================
-   DROP INDICATOR
-   ============================= */
-
-.dropIndicator {
-  position: absolute;
-  z-index: var(--z-index-999, 999);
-
-  background: var(--color-background-secondary-light, rgba(0, 98, 255, 0.06));
-  border: var(--border-width-lg, 2px) dashed var(--color-secondary-blue, rgba(0, 98, 255, 0.8));
-  border-radius: var(--border-radius-md, 6px);
-  will-change: transform, width, height;
-}
-
-@keyframes gs-indicator-pulse {
-  0% {
-    opacity: var(--opacity-50, 0.5);
-  }
-
-  50% {
-    opacity: var(--opacity-100, 1);
-  }
-
-  100% {
-    opacity: var(--opacity-50, 0.5);
-  }
-}
-
-/* =============================
-   HEADER
-   ============================= */
-
-.header {
-  height: 40px;
-  display: flex;
-  align-items: center;
-  padding: var(--spacing-sm, 8px) var(--spacing-lg, 12px);
-
-  cursor: grab;
-  user-select: none;
-
-  background: linear-gradient(180deg,
-      var(--color-background-gray-light, rgba(0, 0, 0, 0.03)),
-      transparent);
-
-  border-bottom: var(--border-width-xs, 1px) solid var(--color-neutral-gray, rgba(0, 0, 0, 0.06));
-}
-
-.header:active {
-  cursor: grabbing;
-}
-
-.title {
-  flex: 1;
-  font-family: var(--font-family-sans, system-ui, -apple-system, "Segoe UI", Roboto);
-  font-weight: var(--font-weight-semibold, 600);
-  font-size: var(--font-size-md, 14px);
-  color: var(--color-text-black, #0f172a);
-}
-
-/* =============================
-   CONTENT
-   ============================= */
 
 .content {
-  overflow: auto;
+  flex: 1;
+  min-height: 0;
   height: 100%;
+  overflow: auto;
 }
 
-.gridItem:hover .resizeHandle,
-.gridItem:hover [data-resize-handle] {
+.fallback {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  font-family: var(--font-family-sans, system-ui, -apple-system, "Segoe UI", Roboto);
+  color: var(--color-text-gray, #64748b);
+}
+
+/* Interacting: widgets must not steal pointer events */
+.interacting .gridItem .content {
+  pointer-events: none;
+}
+
+/* Resize handles only while hovering an item */
+.gridItem [data-resize-handle] {
+  opacity: 0;
+  transition: opacity 150ms ease;
+}
+
+.gridItem:hover [data-resize-handle],
+.resizing [data-resize-handle] {
   opacity: 1;
 }
 
-.resizeHandle.se {
-  right: 6px;
-  bottom: 6px;
+/* =============================
+   DROP PLACEHOLDER
+   ============================= */
+
+.placeholder {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 1;
+  box-sizing: border-box;
+  pointer-events: none;
+  background: var(--color-background-secondary-light, rgba(0, 98, 255, 0.06));
+  border: var(--border-width-lg, 2px) dashed var(--color-secondary-blue, rgba(0, 98, 255, 0.55));
+  will-change: transform, width, height;
+  animation: gs-fade-in 120ms ease-out both;
 }
 
 /* =============================
-   SOFT DISPLACEMENT
+   REMOVE ZONE
    ============================= */
 
-.softDisplaced {
-  backface-visibility: hidden;
-  transform-style: preserve-3d;
+.trash {
+  position: fixed;
+  left: 50%;
+  bottom: 32px;
+  z-index: 10000;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  width: 160px;
+  height: 160px;
+  padding: 16px;
+  box-sizing: border-box;
+  border-radius: 10px;
+  border: 2px solid transparent;
+  background: #f7dadd;
+  color: #c8102e;
+  font-family: var(--font-family-sans, system-ui, -apple-system, "Segoe UI", Roboto);
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.6;
+  text-align: center;
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.14);
+  pointer-events: none;
+  opacity: 0;
+  visibility: hidden;
+  transform: translate3d(-50%, 24px, 0) scale(0.96);
+  transition:
+    opacity 180ms ease,
+    visibility 0s linear 220ms,
+    transform 220ms cubic-bezier(.2, .9, .25, 1),
+    background-color 150ms ease,
+    border-color 150ms ease;
 }
 
-.gridItemInner.gs-animating * {
-  transition: none !important;
-  animation: none !important;
+.trashVisible {
+  opacity: 1;
+  visibility: visible;
+  transform: translate3d(-50%, 0, 0) scale(1);
+  transition:
+    opacity 180ms ease,
+    visibility 0s,
+    transform 220ms cubic-bezier(.2, .9, .25, 1),
+    background-color 150ms ease,
+    border-color 150ms ease;
 }
 
-.gridItem.draggingItem {
-  transition: none !important;
-  will-change: transform;
+.trashActive {
+  background: #f1bcc3;
+  border-color: #c8102e;
+  transform: translate3d(-50%, 0, 0) scale(1.08);
 }
 
-.dragLayerRoot {
-  transition: none !important;
+.trashIcon {
+  flex-shrink: 0;
+}
+
+/* =============================
+   KEYFRAMES
+   ============================= */
+
+@keyframes gs-enter {
+  from {
+    opacity: 0;
+  }
+
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes gs-fade-in {
+  from {
+    opacity: 0;
+  }
+
+  to {
+    opacity: 1;
+  }
 }
 
 /* =============================
    ACCESSIBILITY
    ============================= */
 
-.gridItem:focus {
-  outline: 2px solid rgba(0, 98, 255, 0.12);
-  outline-offset: 2px;
+@media (prefers-reduced-motion: reduce) {
+
+  .gridItem,
+  .gridItemInner,
+  .placeholder,
+  .trash {
+    animation: none !important;
+    transition: none !important;
+  }
 }
-
-
-
-/* =============================
-   RESPONSIVE
-   ============================= */
 
 @media (max-width: 480px) {
   .gridItem {
-    border-radius: 6px;
     box-shadow: var(--box-shadow-xs, 0 1px 6px rgba(0, 0, 0, 0.06));
   }
 }

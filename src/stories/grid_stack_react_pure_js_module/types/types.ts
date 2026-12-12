@@ -37,7 +37,7 @@ export interface GridStackProps {
   isResizable?: boolean
   preventCollision?: boolean
   onLayoutChange?: (layout: Array<GridItem>) => void
-  componentMap?: Record<string, React.ReactNode>
+  componentMap?: Record<string, React.ComponentType<any>>
   dragMode?: dragModeType
   collisionMode?: collisionModeType
   animation?: { duration: number, easing: string }
@@ -59,6 +59,17 @@ export interface GridStackProps {
   hitThresholdPx?: number
   sticky?: boolean
   dragOverlayOffset?: { x: number, y: number }
+  /** Shows a remove zone while dragging; dropping an item on it removes the item. */
+  removable?: boolean
+  /** Called with the removed item (as given in `items`). Return `false` to keep it. */
+  onRemove?: (item: GridItem) => boolean | void
+  /** Content of the built-in remove zone. */
+  removeZoneLabel?: React.ReactNode
+  /** External element that also works as a remove zone (like gridstack's trash). */
+  removeZoneRef?: React.RefObject<HTMLElement | null>
+  /** Called when a drag or resize starts / ends (after the drop settles in the layout). */
+  onDragStart?: (item: GridItem) => void
+  onDragStop?: (item: GridItem, layout: Array<GridItem>) => void
 }
 
 export const PreviewMode = {

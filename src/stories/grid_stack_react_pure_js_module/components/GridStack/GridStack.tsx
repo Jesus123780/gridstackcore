@@ -1,341 +1,233 @@
 import React, {
-  useRef,
-  useState,
-  useEffect,
+  memo,
   useCallback,
+  useEffect,
   useLayoutEffect,
   useMemo,
-  memo,
+  useRef,
+  useState,
   type PointerEvent as ReactPointerEvent,
 } from 'react'
 
-import { useGrid } from '../../hooks/useGrid'
-import DragLayer from '../DragLayer'
-import DropIndicator from '../DropIndicator/DropIndicator'
 import ResizeHandles from '../ResizeHandles/ResizeHandles'
-import {
-  Corner,
-  corners,
-  InitialAnimationValue,
-} from '../../utils/constants'
-import {
-  GridItem,
-  GridStackProps,
-  Overlay,
-  PreviewMode,
-  PreviewModeType,
-} from '../../types/types'
+import { corners, InitialAnimationValue } from '../../utils/constants'
+import type { Corner } from '../../utils/constants'
+import type { GridItem, GridStackProps } from '../../types/types'
+import { collisionModeType, dragModeType, overlayAnchorType } from '../../types/useGrid.types'
+import { compactUp, normalizeLayout, resolveCollision } from '../../utils/collision'
 import styles from './GridStack.module.css'
-import {
-  collisionModeType,
-  dragModeType,
-  overlayAnchorType,
-  PxHelpers,
-} from '../../types/useGrid.types'
-import { StyleResult } from '../../types/GridStack.types'
 
-type Rect = {
+// ─── Constants ───────────────────────────────────────────────────────────────
+
+const useIsoLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect
+
+const EMPTY_PROPS: Record<string, any> = Object.freeze({}) as Record<string, any>
+/** Pointer travel (px) before a press becomes a drag, so clicks inside widgets keep working. */
+const ACTIVATION_DISTANCE = 4
+const AUTO_SCROLL_EDGE = 56
+const AUTO_SCROLL_MAX_SPEED = 18
+/** Push feedback (roll / hit) is skipped beyond this many moved items per frame. */
+const MAX_PUSH_EFFECTS = 24
+const NO_DRAG_SELECTOR = 'input, textarea, select, option, [contenteditable="true"], [data-gs-no-drag]'
+const MIN_GRID_HEIGHT = 200
+
+// ─── Types ───────────────────────────────────────────────────────────────────
+
+type Metrics = {
+  width: number
+  colWidth: number
+  rowHeight: number
+  marginX: number
+  marginY: number
+  padX: number
+  padY: number
+}
+
+type Interaction = {
+  type: 'drag' | 'resize'
+  id: string
+  pointerId: number
+  started: boolean
+  startX: number
+  startY: number
+  clientX: number
+  clientY: number
+  grabX: number
+  grabY: number
+  corner: Corner
+  orig: GridItem
+  el: HTMLElement | null
+  /** Committed layout when the interaction started: every preview is resolved from it. */
+  base: GridItem[]
+  preview: GridItem[]
+  targetKey: string
+  overTrash: boolean
+  scrollParent: HTMLElement | null
+}
+
+// ─── Pure helpers ────────────────────────────────────────────────────────────
+
+const clamp = (value: number, min: number, max: number) =>
+  Math.min(max, Math.max(min, Number.isFinite(value) ? value : min))
+
+const toNumber = (value: unknown, fallback = 0) => {
+  const n = Number(value)
+  return Number.isFinite(n) ? n : fallback
+}
+
+const itemId = (item: Partial<GridItem>) => String(item.i ?? item.id ?? '')
+
+const signature = (layout: ReadonlyArray<GridItem>) =>
+  layout
+    .map((n) => `${n.i}:${n.x},${n.y},${n.w},${n.h}${n.static ? 's' : ''}`)
+    .sort()
+    .join('|')
+
+const slotLeft = (m: Metrics, x: number) => Math.round(m.padX + x * (m.colWidth + m.marginX))
+const slotTop = (m: Metrics, y: number) => Math.round(m.padY + y * (m.rowHeight + m.marginY))
+const slotWidth = (m: Metrics, w: number) => Math.round(m.colWidth * w + m.marginX * Math.max(0, w - 1))
+const slotHeight = (m: Metrics, h: number) => Math.round(m.rowHeight * h + m.marginY * Math.max(0, h - 1))
+
+const translate = (x: number, y: number) => `translate3d(${x}px, ${y}px, 0)`
+
+const computeMetrics = (
+  width: number,
+  cols: number,
+  rowHeight: number,
+  marginX: number,
+  marginY: number,
+  padX: number,
+  padY: number,
+): Metrics => {
+  const usable = Math.max(1, width - padX * 2 - marginX * Math.max(0, cols - 1))
+  return {
+    width,
+    colWidth: Math.max(8, usable / Math.max(1, cols)),
+    rowHeight,
+    marginX,
+    marginY,
+    padX,
+    padY,
+  }
+}
+
+const prefersReducedMotion = () => {
+  try {
+    return typeof window !== 'undefined' && !!window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches
+  } catch {
+    return false
+  }
+}
+
+const isScrollable = (el: HTMLElement) => {
+  const style = getComputedStyle(el)
+  return /(auto|scroll|overlay)/.test(style.overflowY) && el.scrollHeight > el.clientHeight
+}
+
+const findScrollParent = (el: HTMLElement | null): HTMLElement | null => {
+  let node = el?.parentElement ?? null
+  while (node && node !== document.body) {
+    if (isScrollable(node)) return node
+    node = node.parentElement
+  }
+  return (document.scrollingElement as HTMLElement | null) ?? document.documentElement
+}
+
+const pointInRect = (x: number, y: number, rect: DOMRect | null | undefined) =>
+  !!rect && x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom
+
+// ─── Memoized pieces ─────────────────────────────────────────────────────────
+
+/** Widget content: only re-renders when its component or props change. */
+const MemoizedContent = memo(function MemoizedContent({
+  ItemComp,
+  componentProps,
+  fallback,
+}: {
+  ItemComp: React.ComponentType<any> | null
+  componentProps: Record<string, any>
+  fallback: string
+}) {
+  if (!ItemComp) return <div className={styles.fallback}>{fallback}</div>
+  return <ItemComp {...componentProps} />
+})
+
+interface GridItemNodeProps {
+  nodeId: string
   left: number
   top: number
   width: number
   height: number
-}
-
-type MotionVector = {
-  x: number
-  y: number
-  speed: number
-  timestamp: number
-}
-
-type MotionProfile = {
-  dx: number
-  dy: number
-  delay: number
-  duration: number
-  scale: number
-  angle: number
-  distance: number
-  cost: number
-}
-
-type CleanupEntry = (() => void) | number
-
-type MotionDecision = {
-  movementDistance: number
-  overlapPenalty: number
-  layoutShiftPenalty: number
-  directionPenalty: number
-  cost: number
-}
-
-const EPSILON = 0.5
-const SCALE_EPSILON = 0.01
-const DEFAULT_BASE_DURATION = 260
-const DEFAULT_EASING = 'cubic-bezier(.2,.9,.25,1)'
-const DRAG_INERTIA_CAP = 42
-const JITTER_THRESHOLD_PX = 3
-
-/**
- * Clamp a numeric value to a range.
- */
-function clamp(value: number, min: number, max: number) {
-  if (!Number.isFinite(value)) return min
-  return Math.min(max, Math.max(min, value))
-}
-
-/**
- * Safely coerce a value to a finite number.
- */
-function safeNumber(value: unknown, fallback = 0): number {
-  const n = typeof value === 'number' ? value : Number(value)
-  return Number.isFinite(n) ? n : fallback
-}
-
-/**
- * Create a stable layout signature for change detection.
- */
-function layoutSignature(layout: ReadonlyArray<GridItem> | null | undefined): string {
-  if (!layout || layout.length === 0) return ''
-  return layout
-    .map((n) => `${n.i}:${n.x},${n.y},${n.w},${n.h}${n.static ? ':s' : ''}`)
-    .join('|')
-}
-
-/**
- * Compare two layouts at cell precision.
- */
-function layoutsAlmostEqual(
-  a: ReadonlyArray<GridItem> | null | undefined,
-  b: ReadonlyArray<GridItem> | null | undefined,
-  threshold = 0,
-) {
-  if (!a || !b) return false
-  if (a.length !== b.length) return false
-
-  const byIdB = new Map(b.map((n) => [n.i, n]))
-  for (const na of a) {
-    const nb = byIdB.get(na.i)
-    if (!nb) return false
-    if (
-      Math.abs(safeNumber(na.x) - safeNumber(nb.x)) > threshold ||
-      Math.abs(safeNumber(na.y) - safeNumber(nb.y)) > threshold ||
-      Math.abs(safeNumber(na.w) - safeNumber(nb.w)) > threshold ||
-      Math.abs(safeNumber(na.h) - safeNumber(nb.h)) > threshold
-    ) {
-      return false
-    }
-  }
-  return true
-}
-
-/**
- * Merge and deduplicate ids from two layouts.
- */
-function unionIds(a: ReadonlyArray<GridItem>, b: ReadonlyArray<GridItem>): string[] {
-  const s = new Set<string>()
-  a.forEach((n) => s.add(String(n.i)))
-  b.forEach((n) => s.add(String(n.i)))
-  return Array.from(s)
-}
-
-/**
- * Compute axis-aligned rectangle intersection area.
- */
-function intersectionArea(a?: Rect | null, b?: Rect | null): number {
-  if (!a || !b) return 0
-  const left = Math.max(a.left, b.left)
-  const top = Math.max(a.top, b.top)
-  const right = Math.min(a.left + a.width, b.left + b.width)
-  const bottom = Math.min(a.top + a.height, b.top + b.height)
-  const w = Math.max(0, right - left)
-  const h = Math.max(0, bottom - top)
-  return w * h
-}
-
-/**
- * Distance between rectangle centers.
- */
-function rectDistance(a?: Rect | null, b?: Rect | null): number {
-  if (!a || !b) return 0
-  const ax = a.left + a.width / 2
-  const ay = a.top + a.height / 2
-  const bx = b.left + b.width / 2
-  const by = b.top + b.height / 2
-  return Math.hypot(ax - bx, ay - by)
-}
-
-/**
- * Convert a grid item into an approximate pixel rectangle.
- */
-function gridItemToRect(item: GridItem, px: PxHelpers): Rect {
-  return {
-    left: Math.round(px.gridToPx(safeNumber(item.x))),
-    top: Math.round(px.gridToPx(safeNumber(item.y), true)),
-    width: Math.round(px.widthPx(safeNumber(item.w))),
-    height: Math.round(px.heightPx(safeNumber(item.h))),
-  }
-}
-
-/**
- * Invalidate and execute cleanup entries.
- */
-function flushCleanup(store: Record<string, CleanupEntry>) {
-  Object.keys(store).forEach((key) => {
-    const entry = store[key]
-    try {
-      if (typeof entry === 'function') entry()
-      else if (typeof entry === 'number') clearTimeout(entry)
-    } catch {
-      // noop
-    }
-    delete store[key]
-  })
-}
-
-/**
- * Get an item's layout entry by id.
- */
-function getLayoutEntry(layout: ReadonlyArray<GridItem> | null | undefined, id: string | null | undefined) {
-  if (!layout || !id) return null
-  return layout.find((n) => n.i === id) || null
-}
-
-/**
- * Build a preview-aware lookup map.
- */
-function buildLayoutMap(layout: ReadonlyArray<GridItem> | null | undefined) {
-  const map = new Map<string, GridItem>()
-    ; (layout || []).forEach((item) => map.set(item.i, item))
-  return map
-}
-
-/**
- * Estimate a dominant row height from a set of rectangles.
- */
-function estimateRowHeight(rects: Array<Rect | null | undefined>) {
-  const heights = rects
-    .map((r) => (r ? r.height : 0))
-    .filter((h) => Number.isFinite(h) && h > 0)
-  if (!heights.length) return 40
-  return heights.reduce((a, b) => a + b, 0) / heights.length
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Performance: stable empty object to avoid re-creating on every render
-// ─────────────────────────────────────────────────────────────────────────────
-const EMPTY_PROPS: Record<string, any> = {}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Performance: Memoized content wrapper prevents widget re-renders during drag
-// ─────────────────────────────────────────────────────────────────────────────
-const MemoizedContent = memo(function MemoizedContent({
-  ItemComp,
-  componentProps,
-}: {
-  ItemComp: React.ComponentType<any> | null
-  componentProps: Record<string, any>
-}) {
-  if (!ItemComp) return null
-  return <ItemComp {...componentProps} />
-}, (prev, next) => {
-  // Only re-render if the component itself or its props changed
-  if (prev.ItemComp !== next.ItemComp) return false
-  if (prev.componentProps === next.componentProps) return true
-  // Shallow compare componentProps
-  const prevKeys = Object.keys(prev.componentProps)
-  const nextKeys = Object.keys(next.componentProps)
-  if (prevKeys.length !== nextKeys.length) return false
-  return prevKeys.every(key => prev.componentProps[key] === next.componentProps[key])
-})
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Performance: Memoized grid item node — prevents re-render of items whose
-// position/style hasn't changed during drag (the key optimization).
-// ─────────────────────────────────────────────────────────────────────────────
-interface GridItemNodeProps {
-  nodeId: string
-  style: StyleResult
+  transition: string
   className: string
   radio: number
-  isBeingDragged: boolean
-  isDraggable: boolean
-  isResizable: boolean
   isStatic: boolean
+  isResizable: boolean
   ItemComp: React.ComponentType<any> | null
   componentProps: Record<string, any>
+  title: string
   onPointerDown: (e: ReactPointerEvent<HTMLDivElement>) => void
   onResizePointerDown: (e: React.PointerEvent, corner: Corner) => void
-  itemInnerRefCb: (el: HTMLElement | null) => void
+  registerRef: (el: HTMLDivElement | null) => void
 }
 
+/**
+ * One grid cell. All props are primitives or stable references, so the default
+ * shallow comparison skips every item whose box did not change.
+ */
 const GridItemNode = memo(function GridItemNode({
   nodeId,
-  style,
+  left,
+  top,
+  width,
+  height,
+  transition,
   className,
   radio,
-  isBeingDragged,
-  isDraggable,
-  isResizable,
   isStatic,
+  isResizable,
   ItemComp,
   componentProps,
+  title,
   onPointerDown,
   onResizePointerDown,
-  itemInnerRefCb,
+  registerRef,
 }: GridItemNodeProps) {
   return (
     <div
+      ref={registerRef}
       className={className}
+      data-grid-id={nodeId}
+      onPointerDown={onPointerDown}
       style={{
-        ...style,
+        transform: translate(left, top),
+        width,
+        height,
+        transition,
         borderRadius: radio,
       }}
-      data-grid-id={nodeId}
     >
-      <div
-        className={styles.gridItemInner}
-        ref={itemInnerRefCb}
-        onContextMenu={(e) => e.preventDefault()}
-        onPointerDown={onPointerDown}
-      >
-        <div
-          className={styles.content}
-          onContextMenu={(e) => e.preventDefault()}
-        >
-          <MemoizedContent ItemComp={ItemComp} componentProps={componentProps} />
+      <div className={styles.gridItemInner} style={{ borderRadius: radio }}>
+        <div className={styles.content}>
+          <MemoizedContent ItemComp={ItemComp} componentProps={componentProps} fallback={title} />
         </div>
-
         {isResizable && !isStatic && (
-          <ResizeHandles
-            corners={corners as Corner[]}
-            onPointerDown={onResizePointerDown}
-            radio={radio}
-          />
+          <ResizeHandles corners={corners as Corner[]} onPointerDown={onResizePointerDown} radio={radio} />
         )}
       </div>
     </div>
   )
-}, (prev, next) => {
-  // Custom comparator: skip re-render if position/style haven't changed
-  return (
-    prev.style.transform === next.style.transform &&
-    prev.style.width === next.style.width &&
-    prev.style.height === next.style.height &&
-    prev.style.transition === next.style.transition &&
-    prev.className === next.className &&
-    prev.isBeingDragged === next.isBeingDragged &&
-    prev.ItemComp === next.ItemComp &&
-    prev.componentProps === next.componentProps &&
-    prev.radio === next.radio &&
-    prev.isDraggable === next.isDraggable &&
-    prev.isResizable === next.isResizable &&
-    prev.isStatic === next.isStatic
-  )
 })
 
+// ─── Component ───────────────────────────────────────────────────────────────
+
 /**
- * GridStack: production-ready interactive grid layout surface.
+ * GridStack: interactive grid layout with drag, resize, collision handling and
+ * an optional remove zone.
+ *
+ * Interaction model: the dragged element follows the pointer through direct
+ * style writes (one per animation frame, no React render). React only renders
+ * when the target cell changes, and only the items whose box changed.
  */
 export default function GridStack(props: Readonly<GridStackProps>) {
   const {
@@ -347,1140 +239,678 @@ export default function GridStack(props: Readonly<GridStackProps>) {
     isDraggable = true,
     isResizable = true,
     preventCollision = true,
-    onLayoutChange = () => { },
+    onLayoutChange,
     componentMap = {},
     dragMode = dragModeType.overlay,
     collisionMode = collisionModeType.push,
     animation = InitialAnimationValue,
-    dragThrottleMs = 0,
     allowOverlapDuringDrag = false,
     animateOnDrop = true,
     overlayAnchor = overlayAnchorType.grab,
-    snapEnabled = true,
-    snapThreshold = 12,
     showGrid = false,
     enableRollOnPush = false,
     rollAngleMax = 20,
     rollDuration = 320,
     rollStagger = 30,
+    enableHitOnPush = false,
+    hitMultiplier = 1.06,
+    hitDuration = 160,
+    hitThresholdPx = 6,
     sticky = false,
     radio = 15,
-    dragOverlayOffset = { x: 8, y: 8 },
+    dragOverlayOffset,
+    removable = false,
+    onRemove,
+    removeZoneLabel = 'Drop here to remove',
+    removeZoneRef,
+    onDragStart,
+    onDragStop,
   } = props
 
+  const marginX = toNumber(margin?.[0], 0)
+  const marginY = toNumber(margin?.[1], 0)
+  const padX = toNumber(containerPadding?.[0], 0)
+  const padY = toNumber(containerPadding?.[1], 0)
+  const safeRowHeight = toNumber(rowHeight, 30)
+  const offsetX = toNumber(dragOverlayOffset?.x, 0)
+  const offsetY = toNumber(dragOverlayOffset?.y, 0)
+
+  const reducedMotion = useMemo(prefersReducedMotion, [])
+  const duration = reducedMotion ? 0 : Math.max(0, toNumber(animation?.duration, InitialAnimationValue.duration))
+  const easing = animation?.easing || InitialAnimationValue.easing
+  const allowOverlap =
+    allowOverlapDuringDrag || !preventCollision || collisionMode === collisionModeType.none
+
+  // ── Layout state ──────────────────────────────────────────────────────────
+
+  const normalizedItems = useMemo(
+    () => normalizeLayout(items as GridItem[], cols, { sticky }),
+    [items, cols, sticky],
+  )
+
+  const [layout, setLayout] = useState<GridItem[]>(normalizedItems)
+  const [preview, setPreview] = useState<GridItem[] | null>(null)
+  const [active, setActive] = useState<{ id: string; type: 'drag' | 'resize' } | null>(null)
+  const [settlingId, setSettlingId] = useState<string | null>(null)
+  const [removingId, setRemovingId] = useState<string | null>(null)
+  const [overTrash, setOverTrash] = useState(false)
+  const [containerWidth, setContainerWidth] = useState(0)
+
   const containerRef = useRef<HTMLDivElement | null>(null)
-  const itemInnerRefs = useRef<Record<string, HTMLElement>>({})
-  const animCleanupRef = useRef<Record<string, CleanupEntry>>({})
-  const dragSnapshotRef = useRef<Array<GridItem> | null>(null)
-  const lastCommittedLayoutRef = useRef<Array<GridItem> | null>(null)
-  const lastCommittedSignatureRef = useRef<string>('')
-  const lastAppliedSignatureRef = useRef<string>('')
-  const lastPointerRef = useRef<{ x: number; y: number; time: number } | null>(null)
-  const lastMotionVectorRef = useRef<MotionVector | null>(null)
-  const resizeObserverRef = useRef<ResizeObserver | null>(null)
-  const pendingPreviewTimeoutRef = useRef<number | null>(null)
-  const pendingRafRef = useRef<number[]>([])
-  const lastDropTimeoutRef = useRef<number | null>(null)
-  // Cache de pxHelpers — se actualiza en ResizeObserver, no en cada render
-  const pxHelpersRef = useRef<PxHelpers | null>(null)
+  const trashRef = useRef<HTMLDivElement | null>(null)
+  const layoutRef = useRef(layout)
+  const elementsRef = useRef(new Map<string, HTMLDivElement>())
+  const refCallbacksRef = useRef(new Map<string, (el: HTMLDivElement | null) => void>())
+  const interactionRef = useRef<Interaction | null>(null)
+  const rafRef = useRef(0)
+  const settleTimerRef = useRef(0)
+  const listenersRef = useRef<(() => void) | null>(null)
 
-  const [previewCommittedLayout, setPreviewCommittedLayout] = useState<Array<GridItem> | null>(null)
-  const [previewMode, setPreviewMode] = useState<PreviewModeType | null>(null)
-  const [lastDropId, setLastDropId] = useState<string | null>(null)
-  const [containerVersion, setContainerVersion] = useState(0)
+  layoutRef.current = layout
 
-  const reducedMotion = useMemo(() => {
-    try {
-      return typeof window !== 'undefined' && !!window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches
-    } catch {
-      return false
-    }
-  }, [])
+  const metrics = useMemo(
+    () => computeMetrics(containerWidth, cols, safeRowHeight, marginX, marginY, padX, padY),
+    [containerWidth, cols, safeRowHeight, marginX, marginY, padX, padY],
+  )
+  const metricsRef = useRef(metrics)
+  metricsRef.current = metrics
 
-  /**
-   * Resolve the latest container metrics and cell geometry.
-   */
-  const getPxHelpers = useCallback((): PxHelpers => {
-    const containerWidth = Math.max(1, containerRef.current?.clientWidth || 0)
-    const padX = safeNumber(containerPadding?.[0], 0)
-    const padY = safeNumber(containerPadding?.[1], 0)
-    const marginX = safeNumber(margin?.[0], 0)
-    const marginY = safeNumber(margin?.[1], 0)
-    const usableWidth = Math.max(1, containerWidth - padX * 2 - marginX * Math.max(0, cols - 1))
-    const colWidth = Math.max(8, usableWidth / Math.max(1, cols))
-    return {
-      colWidth,
-      rowHeight: safeNumber(rowHeight, 30),
-      marginX,
-      marginY,
-      containerPadding,
-      gridToPx: (gridX: number, isY = false) =>
-        Math.round(
-          (isY ? (safeNumber(rowHeight, 30) + marginY) : (colWidth + marginX)) * safeNumber(gridX) +
-          (isY ? padY : padX),
-        ),
-      widthPx: (w: number) => Math.round(colWidth * safeNumber(w) + marginX * Math.max(0, safeNumber(w) - 1)),
-      heightPx: (h: number) => Math.round(safeNumber(rowHeight, 30) * safeNumber(h) + marginY * Math.max(0, safeNumber(h) - 1)),
-      containerRect: (containerRef.current?.getBoundingClientRect?.() || ({ left: 0, top: 0 } as DOMRect)),
-    }
-  }, [cols, containerPadding, margin, rowHeight])
-
-  const grid = useGrid({
-    items,
-    cols,
-    rowHeight,
-    margin,
-    containerPadding,
-    preventCollision,
-    dragMode,
-    collisionMode,
-    dragThrottleMs,
-    onLayoutChange,
-    allowOverlapDuringDrag,
-    animateOnDrop,
-    overlayAnchor,
-    snapEnabled,
-    snapThreshold,
-    reflowDuringDrag: true,
-    sticky,
-    reflowMaxDepth: 20,
-    dragOverlayOffset: { x: 8, y: 8 },
+  // Latest props for the window listeners (they are bound once per interaction).
+  const latest = useRef({
+    cols, collisionMode, allowOverlap, sticky, removable, onRemove, onLayoutChange, onDragStart,
+    onDragStop, removeZoneRef, items, duration, easing, animateOnDrop, offsetX, offsetY,
+    enableRollOnPush, rollAngleMax, rollDuration, rollStagger, enableHitOnPush, hitMultiplier,
+    hitDuration, hitThresholdPx, overlayAnchor,
   })
+  latest.current = {
+    cols, collisionMode, allowOverlap, sticky, removable, onRemove, onLayoutChange, onDragStart,
+    onDragStop, removeZoneRef, items, duration, easing, animateOnDrop, offsetX, offsetY,
+    enableRollOnPush, rollAngleMax, rollDuration, rollStagger, enableHitOnPush, hitMultiplier,
+    hitDuration, hitThresholdPx, overlayAnchor,
+  }
 
-  /**
-   * Save a snapshot of the current resolved layout for cancel/revert flows.
-   */
-  const saveDragSnapshot = useCallback(() => {
-    try {
-      dragSnapshotRef.current = grid.layout.map((n) => ({ ...n }))
-    } catch {
-      dragSnapshotRef.current = null
+  // ── External items → internal layout ─────────────────────────────────────
+
+  useIsoLayoutEffect(() => {
+    if (signature(normalizedItems) === signature(layoutRef.current)) return
+    // The parent replaced the items while an interaction was running: the
+    // interaction's base is stale, so drop it instead of committing it.
+    if (interactionRef.current) {
+      listenersRef.current?.()
+      interactionRef.current = null
+      setActive(null)
+      setPreview(null)
+      setOverTrash(false)
     }
-  }, [grid.layout])
+    layoutRef.current = normalizedItems
+    setLayout(normalizedItems)
+  }, [normalizedItems])
 
-  /**
-   * Store the last pointer motion to feed motion-aware animations.
-   */
-  const updatePointerMotion = useCallback((e: ReactPointerEvent<HTMLElement>) => {
-    const now = typeof performance !== 'undefined' ? performance.now() : Date.now()
-    const x = safeNumber(e.clientX)
-    const y = safeNumber(e.clientY)
-    const last = lastPointerRef.current
-    if (last) {
-      const dt = Math.max(1, now - last.time)
-      const dx = x - last.x
-      const dy = y - last.y
-      const speed = Math.hypot(dx, dy) / dt
-      lastMotionVectorRef.current = {
-        x: dx,
-        y: dy,
-        speed,
-        timestamp: now,
-      }
-    }
-    lastPointerRef.current = { x, y, time: now }
-  }, [])
+  // ── Container measurement ────────────────────────────────────────────────
 
-  /**
-   * Measure rendered rectangles for FLIP.
-   */
-  const measureRects = useCallback((ids: string[]) => {
-    const rects: Record<string, Rect> = {}
-    const containerRect = containerRef.current?.getBoundingClientRect?.()
-    if (!containerRect) return rects
-
-    for (const id of ids) {
-      const el = itemInnerRefs.current[id]
-      if (!el) continue
-      const r = el.getBoundingClientRect()
-      rects[id] = {
-        left: r.left - containerRect.left,
-        top: r.top - containerRect.top,
-        width: r.width,
-        height: r.height,
-      }
-    }
-    return rects
-  }, [])
-
-  /**
-   * Return the duration to use for a motion profile.
-   */
-  const durationFromCost = useCallback((base: number, cost: number) => {
-    return clamp(Math.round(base + cost * 0.12), 140, 620)
-  }, [])
-
-  /**
-   * Compute a physics-like cost for a layout delta.
-   */
-  const computeMotionDecision = useCallback(
-    (
-      firstRect: Rect,
-      lastRect: Rect,
-      movingRect?: Rect | null,
-      velocity?: MotionVector | null,
-    ): MotionDecision => {
-      const movementDistance = rectDistance(firstRect, lastRect)
-
-      const overlapPenalty = movingRect ? clamp(intersectionArea(lastRect, movingRect) / Math.max(1, lastRect.width * lastRect.height), 0, 1) : 0
-
-      const layoutShiftPenalty =
-        (Math.abs(lastRect.left - firstRect.left) + Math.abs(lastRect.top - firstRect.top)) /
-        Math.max(1, estimateRowHeight([firstRect, lastRect]))
-
-      const motion = velocity ?? lastMotionVectorRef.current
-      const dx = lastRect.left - firstRect.left
-      const dy = lastRect.top - firstRect.top
-      let directionPenalty = 0.25
-
-      if (motion) {
-        const mag = Math.max(1, Math.hypot(motion.x, motion.y))
-        const nmx = motion.x / mag
-        const nmy = motion.y / mag
-        const mv = Math.hypot(dx, dy) || 1
-        const ndx = dx / mv
-        const ndy = dy / mv
-        const alignment = clamp(nmx * ndx + nmy * ndy, -1, 1)
-        directionPenalty = (1 - alignment) / 2
-      }
-
-      return {
-        movementDistance,
-        overlapPenalty,
-        layoutShiftPenalty,
-        directionPenalty,
-        cost:
-          movementDistance +
-          overlapPenalty * 1000 +
-          layoutShiftPenalty * 24 +
-          directionPenalty * 40,
-      }
-    },
-    [],
-  )
-
-  /**
-   * Compute the final FLIP motion profile map using movement cost, direction and inertia.
-   */
-  const computeSoftDisplacement = useCallback(
-    (
-      firstRects: Record<string, Rect> = {},
-      lastRects: Record<string, Rect> = {},
-      movingId: string | null = null,
-    ) => {
-      const out: Record<string, MotionProfile> = {}
-      const ids = Object.keys(lastRects)
-      if (!ids.length) return out
-
-      const movingRect = movingId ? (lastRects[movingId] || firstRects[movingId] || null) : null
-      const approxRow = estimateRowHeight([
-        ...ids.map((id) => firstRects[id]),
-        ...ids.map((id) => lastRects[id]),
-      ])
-
-      const scored = ids
-        .filter((id) => id !== movingId)
-        .map((id) => {
-          const first = firstRects[id]
-          const last = lastRects[id]
-          if (!first || !last) return null
-
-          const dx = last.left - first.left
-          const dy = last.top - first.top
-          if (Math.abs(dx) < JITTER_THRESHOLD_PX && Math.abs(dy) < JITTER_THRESHOLD_PX) {
-            return null
-          }
-
-          const decision = computeMotionDecision(first, last, movingRect, lastMotionVectorRef.current)
-          const depthBias = movingRect ? rectDistance(last, movingRect) / Math.max(1, approxRow) : 0
-          const inertia = clamp(lastMotionVectorRef.current?.speed ?? 0, 0, DRAG_INERTIA_CAP)
-
-          return {
-            id,
-            first,
-            last,
-            dx,
-            dy,
-            cost: decision.cost + depthBias * 8 - inertia * 2,
-            decision,
-          }
-        })
-        .filter(Boolean) as Array<{
-          id: string
-          first: Rect
-          last: Rect
-          dx: number
-          dy: number
-          cost: number
-          decision: MotionDecision
-        }>
-
-      scored.sort((a, b) => a.cost - b.cost)
-
-      for (let i = 0; i < scored.length; i += 1) {
-        const entry = scored[i]
-        const distance = Math.hypot(entry.dx, entry.dy)
-        const overlapInfluence = clamp(entry.decision.overlapPenalty, 0, 1)
-        const directionInfluence = clamp(entry.decision.directionPenalty, 0, 1)
-        const inertiaInfluence = clamp((lastMotionVectorRef.current?.speed ?? 0) / DRAG_INERTIA_CAP, 0, 1)
-
-        const delay = Math.round(
-          clamp(
-            i * rollStagger * 0.55 + (distance / Math.max(1, approxRow)) * 12 * (1 - inertiaInfluence),
-            0,
-            360,
-          ),
-        )
-
-        const angleBase = clamp((entry.dy / Math.max(1, approxRow)) * 3.5, -8, 8)
-        const angle = Math.round(
-          angleBase * (1 - 0.4 * directionInfluence) + (entry.dy > 0 ? 1 : -1) * overlapInfluence * 2,
-        )
-
-        const duration = durationFromCost(animation?.duration ?? DEFAULT_BASE_DURATION, entry.cost)
-        const scale = clamp(1 - overlapInfluence * 0.015, 0.97, 1)
-
-        out[entry.id] = {
-          dx: Math.round(entry.dx * 0.96),
-          dy: Math.round(entry.dy * 0.96),
-          delay,
-          duration,
-          scale,
-          angle,
-          distance,
-          cost: entry.cost,
-        }
-      }
-
-      return out
-    },
-    [animation?.duration, computeMotionDecision, durationFromCost, rollStagger],
-  )
-
-  /**
-   * Compute roll map for secondary 3D depth cue on push-like reflow.
-   */
-  const computeRollMap = useCallback(
-    (
-      fromLayout: ReadonlyArray<GridItem>,
-      toLayout: ReadonlyArray<GridItem>,
-      movingId: string | null,
-    ): Record<string, { deltaRows: number; angle: number; delay: number; axis: 'x' | 'y' }> => {
-      if (!enableRollOnPush || !fromLayout || !toLayout) return {}
-      const byIdFrom = buildLayoutMap(fromLayout)
-      const byIdTo = buildLayoutMap(toLayout)
-      const roll: Record<string, { deltaRows: number; angle: number; delay: number; axis: 'x' | 'y' }> = {}
-      const movingFrom = movingId ? byIdFrom.get(movingId) || null : null
-
-      const entries = Array.from(byIdTo.entries()).filter(([id]) => id !== movingId)
-      const scored = entries
-        .map(([id, to]) => {
-          const fr = byIdFrom.get(id)
-          if (!fr) return null
-          const deltaRows = safeNumber(to.y) - safeNumber(fr.y)
-          if (deltaRows === 0) return null
-          const relX = safeNumber(fr.x) - safeNumber(movingFrom?.x ?? to.x)
-          const relY = safeNumber(fr.y) - safeNumber(movingFrom?.y ?? to.y)
-          const primaryAxis: 'x' | 'y' = Math.abs(relY) >= Math.abs(relX) ? 'y' : 'x'
-          const cost = Math.abs(deltaRows) * 10 + Math.hypot(relX, relY)
-          return { id, fr, to, deltaRows, relX, relY, primaryAxis, cost }
-        })
-        .filter(Boolean) as Array<{
-          id: string
-          fr: GridItem
-          to: GridItem
-          deltaRows: number
-          relX: number
-          relY: number
-          primaryAxis: 'x' | 'y'
-          cost: number
-        }>
-
-      scored.sort((a, b) => a.cost - b.cost)
-
-      scored.forEach((entry, index) => {
-        const magnitude = clamp(entry.deltaRows * (rollAngleMax / 2), -rollAngleMax, rollAngleMax)
-        const angle =
-          entry.primaryAxis === 'y'
-            ? entry.relY > 0
-              ? Math.abs(magnitude)
-              : -Math.abs(magnitude)
-            : entry.relX > 0
-              ? Math.abs(magnitude)
-              : -Math.abs(magnitude)
-
-        const distance = Math.hypot(entry.relX, entry.relY)
-        const delay = Math.round(clamp(index * rollStagger + distance * 2, 0, 350))
-
-        roll[entry.id] = {
-          deltaRows: entry.deltaRows,
-          angle,
-          delay,
-          axis: entry.primaryAxis,
-        }
-      })
-
-      return roll
-    },
-    [enableRollOnPush, rollAngleMax, rollStagger],
-  )
-
-  /**
-   * Cancel all running motion timers and cleanup inline styles.
-   */
-  const clearMotionArtifacts = useCallback(() => {
-    flushCleanup(animCleanupRef.current)
-
-    if (pendingPreviewTimeoutRef.current != null) {
-      clearTimeout(pendingPreviewTimeoutRef.current)
-      pendingPreviewTimeoutRef.current = null
-    }
-
-    if (lastDropTimeoutRef.current != null) {
-      clearTimeout(lastDropTimeoutRef.current)
-      lastDropTimeoutRef.current = null
-    }
-
-    pendingRafRef.current.forEach((id) => cancelAnimationFrame(id))
-    pendingRafRef.current = []
-  }, [])
-
-  /**
-   * Play FLIP animation for a layout delta with cost-aware durations and cleanup.
-   */
-  const playFLIP = useCallback(
-    (
-      firstRects: Record<string, Rect>,
-      lastRects: Record<string, Rect>,
-      options: {
-        duration?: number
-        easing?: string
-        delayMap?: Record<string, number>
-      } = {},
-    ) => {
-      if (reducedMotion) {
-        Object.keys(lastRects).forEach((id) => {
-          const el = itemInnerRefs.current[id]
-          if (!el) return
-          el.style.transition = 'none'
-          el.style.transform = ''
-          el.style.opacity = '1'
-          el.style.willChange = ''
-        })
-        return
-      }
-
-      const baseDuration = options.duration ?? animation?.duration ?? DEFAULT_BASE_DURATION
-      const easing = options.easing ?? animation?.easing ?? DEFAULT_EASING
-      const delayMap = options.delayMap || {}
-
-      flushCleanup(animCleanupRef.current)
-
-      const entries: Array<{
-        id: string
-        el: HTMLElement
-        dx: number
-        dy: number
-        sx: number
-        sy: number
-        dynDuration: number
-        delay: number
-      }> = []
-
-      Object.keys(lastRects).forEach((id) => {
-        const el = itemInnerRefs.current[id]
-        const first = firstRects[id]
-        const last = lastRects[id]
-        if (!el || !first || !last) return
-
-        const dx = Math.round(first.left - last.left)
-        const dy = Math.round(first.top - last.top)
-        const sx = last.width > 0 ? first.width / last.width : 1
-        const sy = last.height > 0 ? first.height / last.height : 1
-
-        if (Math.abs(dx) < EPSILON && Math.abs(dy) < EPSILON && Math.abs(1 - sx) < SCALE_EPSILON && Math.abs(1 - sy) < SCALE_EPSILON) {
-          return
-        }
-
-        const movingDecision = computeMotionDecision(first, last, null, lastMotionVectorRef.current)
-        const dynamicDuration = durationFromCost(baseDuration, movingDecision.cost)
-        const delay = Math.max(0, safeNumber(delayMap[id], 0))
-
-        entries.push({
-          id,
-          el,
-          dx,
-          dy,
-          sx: Number.isFinite(sx) ? sx : 1,
-          sy: Number.isFinite(sy) ? sy : 1,
-          dynDuration: dynamicDuration,
-          delay,
-        })
-      })
-
-      if (!entries.length) return
-
-      entries.forEach(({ el, dx, dy, sx, sy }) => {
-        el.style.transition = 'none'
-        el.style.transformOrigin = '50% 50%'
-        el.style.transform = `translate3d(${dx}px, ${dy}px, 0) scale(${sx}, ${sy})`
-        el.style.opacity = '0.995'
-        el.style.willChange = 'transform, opacity'
-      })
-
-      const raf1 = requestAnimationFrame(() => {
-        const raf2 = requestAnimationFrame(() => {
-          entries.forEach(({ id, el, dynDuration, delay }) => {
-            const opacityDuration = Math.max(120, Math.round(dynDuration * 0.6))
-            el.style.transition = `transform ${dynDuration}ms ${easing} ${delay}ms, opacity ${opacityDuration}ms ease-out ${delay}ms`
-            el.style.transform = 'translate3d(0, 0, 0) scale(1, 1)'
-            el.style.opacity = '1'
-
-            let finished = false
-            const cleanup = () => {
-              if (finished) return
-              finished = true
-              try {
-                el.removeEventListener('transitionend', onEnd)
-              } catch {
-                // noop
-              }
-              try {
-                el.style.transition = ''
-                el.style.willChange = ''
-                el.style.transform = ''
-                el.style.opacity = ''
-                el.style.transformOrigin = ''
-              } catch {
-                // noop
-              }
-            }
-
-            const onEnd = (ev: TransitionEvent) => {
-              if (ev.propertyName && ev.propertyName !== 'transform') return
-              cleanup()
-            }
-
-            el.addEventListener('transitionend', onEnd)
-
-            const tid = window.setTimeout(cleanup, dynDuration + delay + 180)
-            animCleanupRef.current[`flip-${id}`] = () => {
-              try {
-                el.removeEventListener('transitionend', onEnd)
-              } catch {
-                // noop
-              }
-              clearTimeout(tid)
-              cleanup()
-            }
-          })
-        })
-        pendingRafRef.current.push(raf2)
-      })
-
-      pendingRafRef.current.push(raf1)
-    },
-    [animation?.duration, animation?.easing, computeMotionDecision, durationFromCost, reducedMotion],
-  )
-
-  /**
-   * Resolve the style of a grid item using the live preview layout when available.
-   */
-  const posToStyle = useCallback(
-    (node: GridItem, sourceLayout?: ReadonlyArray<GridItem> | null): StyleResult => {
-      const px = getPxHelpers()
-      const layoutSource = sourceLayout ?? (previewMode === PreviewMode.Live || previewMode === PreviewMode.Reverting ? previewCommittedLayout : null)
-      const item = getLayoutEntry(layoutSource, node.i) || node
-      const rect = gridItemToRect(item, px)
-
-      const isPreviewActive = Boolean(previewCommittedLayout && (previewMode === PreviewMode.Live || previewMode === PreviewMode.Reverting))
-      const baseDuration = isPreviewActive ? animation?.duration ?? DEFAULT_BASE_DURATION : Math.max(180, Math.round((animation?.duration ?? DEFAULT_BASE_DURATION) * 0.85))
-      const easing = animation?.easing ?? DEFAULT_EASING
-      const isDragged = grid.overlay?.i === node.i
-
-      return {
-        transform: `translate3d(${rect.left}px, ${rect.top}px, 0)`,
-        width: `${rect.width}px`,
-        height: `${rect.height}px`,
-        transition: isDragged
-          ? 'none'
-          : `transform ${baseDuration}ms ${easing}, width ${baseDuration}ms ${easing}, height ${baseDuration}ms ${easing}, opacity ${Math.max(120, Math.round(baseDuration * 0.65))}ms ease`,
-        willChange: isDragged ? 'transform' : 'transform, width, height',
-      }
-    },
-    [animation?.duration, animation?.easing, getPxHelpers, grid.overlay?.i, previewCommittedLayout, previewMode],
-  )
-
-  /**
-   * Compute a preview style from a target layout.
-   */
-  const previewStyleFor = useCallback(
-    (node: GridItem, px: PxHelpers, sourceLayout: ReadonlyArray<GridItem> | null): StyleResult => {
-      const found = getLayoutEntry(sourceLayout, node.i)
-      if (!found) return posToStyle(node, sourceLayout)
-      const rect = gridItemToRect(found, px)
-      const baseDuration = animation?.duration ?? DEFAULT_BASE_DURATION
-      const easing = animation?.easing ?? DEFAULT_EASING
-      return {
-        transform: `translate3d(${rect.left}px, ${rect.top}px, 0)`,
-        width: `${rect.width}px`,
-        height: `${rect.height}px`,
-        transition: `transform ${baseDuration}ms ${easing}, width ${baseDuration}ms ${easing}, height ${baseDuration}ms ${easing}`,
-        willChange: 'transform, width, height',
-      }
-    },
-    [animation?.duration, animation?.easing, posToStyle],
-  )
-
-  /**
-   * Handle drag start with pointer capture and snapshotting.
-   */
-  const handleHeaderPointerDown = useCallback(
-    (e: ReactPointerEvent, node: GridItem) => {
-      if (!isDraggable || node.static) return
-      try {
-        e.currentTarget?.setPointerCapture?.(e.pointerId)
-      } catch {
-        // noop
-      }
-
-      // Clear any pending drop-settle state from a previous interaction
-      clearMotionArtifacts()
-      setPreviewCommittedLayout(null)
-      setPreviewMode(null)
-      saveDragSnapshot()
-      lastPointerRef.current = { x: safeNumber(e.clientX), y: safeNumber(e.clientY), time: typeof performance !== 'undefined' ? performance.now() : Date.now() }
-      lastMotionVectorRef.current = null
-
-      const pxHelpers = getPxHelpers()
-      grid.startDrag(e, node, pxHelpers)
-    },
-    [clearMotionArtifacts, getPxHelpers, grid, isDraggable, saveDragSnapshot],
-  )
-
-  /**
-   * Handle resize start with pointer capture and snapshotting.
-   */
-  const handleResizePointerDown = useCallback(
-    (e: ReactPointerEvent<HTMLDivElement>, node: GridItem, corner: string) => {
-      if (!isResizable || node.static) return
-      try {
-        e.currentTarget?.setPointerCapture?.(e.pointerId)
-      } catch {
-        // noop
-      }
-
-      // Clear any pending drop-settle state from a previous interaction
-      clearMotionArtifacts()
-      setPreviewCommittedLayout(null)
-      setPreviewMode(null)
-      saveDragSnapshot()
-      lastPointerRef.current = { x: safeNumber(e.clientX), y: safeNumber(e.clientY), time: typeof performance !== 'undefined' ? performance.now() : Date.now() }
-      lastMotionVectorRef.current = null
-
-      const pxHelpers = getPxHelpers()
-      grid.startResize(e, node, corner, pxHelpers)
-    },
-    [clearMotionArtifacts, getPxHelpers, grid, isResizable, saveDragSnapshot],
-  )
-
-  /**
-   * Handle pointer move and keep motion metadata updated.
-   */
-  const handlePointerMove = useCallback(
-    (e: ReactPointerEvent<HTMLDivElement>) => {
-      updatePointerMotion(e)
-      grid.onPointerMove(e)
-    },
-    [grid, updatePointerMotion],
-  )
-
-  /**
-   * Revert the last interaction using the captured drag snapshot.
-   */
-  const handlePointerCancel = useCallback(() => {
-    grid.cancelInteraction?.()
-
-    const original = dragSnapshotRef.current
-    const preview = lastCommittedLayoutRef.current
-    if (!original || !preview) {
-      setPreviewCommittedLayout(null)
-      setPreviewMode(null)
-      clearMotionArtifacts()
-      return
-    }
-
-    const ids = unionIds(preview, original)
-    const firstRects = measureRects(ids)
-
-    setPreviewCommittedLayout(preview)
-    setPreviewMode(PreviewMode.Reverting)
-
-    const raf1 = requestAnimationFrame(() => {
-      setPreviewCommittedLayout(original)
-      const raf2 = requestAnimationFrame(() => {
-        const lastRects = measureRects(ids)
-        const draggedId = grid.overlay?.i ?? null
-        if (draggedId) {
-          delete firstRects[draggedId]
-          delete lastRects[draggedId]
-        }
-
-        playFLIP(firstRects, lastRects, {
-          duration: animation?.duration ?? DEFAULT_BASE_DURATION,
-          easing: animation?.easing ?? DEFAULT_EASING,
-        })
-
-        pendingPreviewTimeoutRef.current = window.setTimeout(() => {
-          setPreviewCommittedLayout(null)
-          setPreviewMode(null)
-          dragSnapshotRef.current = null
-          lastCommittedLayoutRef.current = null
-          clearMotionArtifacts()
-        }, Math.max(160, (animation?.duration ?? DEFAULT_BASE_DURATION) + 40))
-        pendingRafRef.current.push(raf2)
-      })
-      pendingRafRef.current.push(raf1)
-    })
-  }, [animation?.duration, animation?.easing, clearMotionArtifacts, grid, measureRects, playFLIP])
-
-  /**
-   * Handle pointer up: commit and cleanup.
-   *
-   * We defer clearing the preview state by one frame so that items transition
-   * smoothly from their preview positions to the final committed positions
-   * instead of snapping instantly (which causes the flash/jump).
-   */
-  const handlePointerUp = useCallback(
-    (e: ReactPointerEvent<HTMLDivElement>) => {
-      const droppedId = grid.overlay?.i ?? null
-      try {
-        e.currentTarget?.releasePointerCapture?.(e.pointerId)
-      } catch {
-        // noop
-      }
-
-      grid.endInteraction(e)
-
-      if (droppedId) {
-        setLastDropId(droppedId)
-        if (lastDropTimeoutRef.current != null) {
-          clearTimeout(lastDropTimeoutRef.current)
-        }
-        lastDropTimeoutRef.current = window.setTimeout(() => setLastDropId(null), Math.max(160, (animation?.duration ?? DEFAULT_BASE_DURATION) + 40))
-      }
-
-      // Defer preview cleanup by two frames so the CSS transitions on .gridItem
-      // can interpolate between the last preview position and the committed position.
-      // This prevents the flash caused by the preview being removed in the same
-      // frame that items re-render at their final positions.
-      dragSnapshotRef.current = null
-      lastCommittedLayoutRef.current = null
-
-      const raf1 = requestAnimationFrame(() => {
-        const raf2 = requestAnimationFrame(() => {
-          setPreviewCommittedLayout(null)
-          setPreviewMode(null)
-          clearMotionArtifacts()
-        })
-        pendingRafRef.current.push(raf2)
-      })
-      pendingRafRef.current.push(raf1)
-    },
-    [animation?.duration, clearMotionArtifacts, grid],
-  )
-
-  /**
-   * Apply CSS variables to keep the background grid perfectly aligned with the grid math.
-   */
-  useEffect(() => {
+  useIsoLayoutEffect(() => {
     const el = containerRef.current
     if (!el) return
+    setContainerWidth(el.clientWidth)
 
-    const applyCssVars = () => {
-      const px = getPxHelpers()
-      // Cachear pxHelpers para que visibleItems no llame clientWidth en cada render
-      pxHelpersRef.current = px
-      const cellW = Math.round(px.colWidth + px.marginX)
-      const cellH = Math.round(px.rowHeight + px.marginY)
-      const padX = safeNumber(px.containerPadding?.[0], 0)
-      const padY = safeNumber(px.containerPadding?.[1], 0)
-
-      el.style.setProperty('--gs-cell-w', `${cellW}px`)
-      el.style.setProperty('--gs-cell-h', `${cellH}px`)
-      el.style.setProperty('--gs-offset-x', `${padX}px`)
-      el.style.setProperty('--gs-offset-y', `${padY}px`)
-      el.style.setProperty('--gs-grid-color', 'rgba(15,23,42,0.04)')
-      el.style.setProperty('--gs-grid-line', '1px')
-    }
-
-    applyCssVars()
-
-    resizeObserverRef.current?.disconnect()
-    resizeObserverRef.current = new ResizeObserver(() => {
-      applyCssVars()
-      setContainerVersion((v) => v + 1)
+    let frame = 0
+    const observer = new ResizeObserver((entries) => {
+      const width = Math.round(entries[0]?.contentRect.width ?? el.clientWidth)
+      cancelAnimationFrame(frame)
+      frame = requestAnimationFrame(() => setContainerWidth(width))
     })
-
-    resizeObserverRef.current.observe(el)
-    const onWindowResize = () => applyCssVars()
-    window.addEventListener('resize', onWindowResize)
-
+    observer.observe(el)
     return () => {
-      resizeObserverRef.current?.disconnect()
-      resizeObserverRef.current = null
-      window.removeEventListener('resize', onWindowResize)
+      cancelAnimationFrame(frame)
+      observer.disconnect()
     }
-  }, [containerPadding, cols, getPxHelpers, margin, rowHeight])
+  }, [])
 
-  /**
-   * React to committed layout changes emitted by the grid engine.
-   * The preview layout is treated as the authoritative visual target during interaction.
-   */
-  useLayoutEffect(() => {
-    const committed = grid.overlay?.committedLayout ?? null
-    if (!committed || !committed.length) return
+  // Keep the background grid aligned with the cell math.
+  useIsoLayoutEffect(() => {
+    const el = containerRef.current
+    if (!el) return
+    el.style.setProperty('--gs-cell-w', `${metrics.colWidth + metrics.marginX}px`)
+    el.style.setProperty('--gs-cell-h', `${metrics.rowHeight + metrics.marginY}px`)
+    el.style.setProperty('--gs-offset-x', `${metrics.padX}px`)
+    el.style.setProperty('--gs-offset-y', `${metrics.padY}px`)
+  }, [metrics])
 
-    const committedSignature = layoutSignature(committed)
-    if (committedSignature && committedSignature === lastAppliedSignatureRef.current) {
+  // ── Commit helpers ───────────────────────────────────────────────────────
+
+  const commitLayout = useCallback((next: GridItem[]) => {
+    if (signature(next) === signature(layoutRef.current)) return false
+    layoutRef.current = next
+    setLayout(next)
+    latest.current.onLayoutChange?.(next)
+    return true
+  }, [])
+
+  const itemData = useCallback((id: string): GridItem => {
+    const found = (latest.current.items as GridItem[]).find((it) => itemId(it) === id)
+    const node = layoutRef.current.find((n) => n.i === id)
+    return { ...(found ?? {}), ...(node ?? {}), i: id } as GridItem
+  }, [])
+
+  // ── Push feedback (roll / hit) via the Web Animations API ────────────────
+
+  const playPushEffects = useCallback((before: GridItem[], after: GridItem[], movingId: string) => {
+    const p = latest.current
+    if ((!p.enableRollOnPush && !p.enableHitOnPush) || p.duration === 0) return
+    const m = metricsRef.current
+    const prev = new Map(before.map((n) => [n.i, n]))
+    let count = 0
+    for (const node of after) {
+      if (node.i === movingId || count >= MAX_PUSH_EFFECTS) continue
+      const old = prev.get(node.i)
+      if (!old) continue
+      const dy = (node.y - old.y) * (m.rowHeight + m.marginY)
+      const dx = (node.x - old.x) * (m.colWidth + m.marginX)
+      if (Math.abs(dx) < 1 && Math.abs(dy) < 1) continue
+      const inner = elementsRef.current.get(node.i)?.firstElementChild as HTMLElement | null
+      if (!inner?.animate) continue
+      const delay = count * p.rollStagger
+      count += 1
+
+      if (p.enableRollOnPush) {
+        const angle = clamp((dy !== 0 ? Math.sign(dy) : Math.sign(dx)) * p.rollAngleMax * 0.5, -p.rollAngleMax, p.rollAngleMax)
+        const axis = Math.abs(dy) >= Math.abs(dx) ? 'rotateX' : 'rotateY'
+        inner.animate(
+          [
+            { transform: 'perspective(800px) rotateX(0deg)' },
+            { transform: `perspective(800px) ${axis}(${angle}deg)` },
+            { transform: 'perspective(800px) rotateX(0deg)' },
+          ],
+          { duration: p.rollDuration, delay, easing: 'cubic-bezier(.2,.9,.25,1)' },
+        )
+      }
+      if (p.enableHitOnPush && Math.hypot(dx, dy) >= p.hitThresholdPx) {
+        inner.animate(
+          [{ scale: '1' }, { scale: String(p.hitMultiplier) }, { scale: '1' }],
+          { duration: p.hitDuration, delay, easing: 'ease-out', composite: 'add' },
+        )
+      }
+    }
+  }, [])
+
+  // ── Interaction core ─────────────────────────────────────────────────────
+
+  const applyCandidate = useCallback((it: Interaction, candidate: GridItem) => {
+    const key = `${candidate.x},${candidate.y},${candidate.w},${candidate.h}`
+    if (key === it.targetKey) return
+    it.targetKey = key
+    const p = latest.current
+    const result = resolveCollision(it.base, candidate, {
+      cols: p.cols,
+      collisionMode: p.collisionMode,
+      allowOverlap: p.allowOverlap,
+      sticky: p.sticky,
+    })
+    // Rejected (e.g. a static item is in the way): keep the last valid preview.
+    if (!result.success) return
+    const before = it.preview
+    it.preview = result.layout
+    setPreview(result.layout)
+    playPushEffects(before, result.layout, it.id)
+  }, [playPushEffects])
+
+  const isOverRemoveZone = useCallback((x: number, y: number) => {
+    const p = latest.current
+    if (!p.removable) return false
+    const external = p.removeZoneRef?.current ?? null
+    return (
+      pointInRect(x, y, trashRef.current?.getBoundingClientRect()) ||
+      pointInRect(x, y, external?.getBoundingClientRect())
+    )
+  }, [])
+
+  const autoScroll = useCallback((it: Interaction) => {
+    const parent = it.scrollParent
+    if (!parent || it.overTrash) return false
+    const isRoot = parent === document.scrollingElement || parent === document.documentElement
+    const top = isRoot ? 0 : parent.getBoundingClientRect().top
+    const bottom = isRoot ? window.innerHeight : parent.getBoundingClientRect().bottom
+    let speed = 0
+    if (it.clientY < top + AUTO_SCROLL_EDGE) speed = -((top + AUTO_SCROLL_EDGE - it.clientY) / AUTO_SCROLL_EDGE)
+    else if (it.clientY > bottom - AUTO_SCROLL_EDGE) speed = (it.clientY - (bottom - AUTO_SCROLL_EDGE)) / AUTO_SCROLL_EDGE
+    if (speed === 0) return false
+    const before = parent.scrollTop
+    parent.scrollTop = before + clamp(speed, -1, 1) * AUTO_SCROLL_MAX_SPEED
+    return parent.scrollTop !== before
+  }, [])
+
+  const tick = useCallback(() => {
+    rafRef.current = 0
+    const it = interactionRef.current
+    const container = containerRef.current
+    if (!it?.started || !container) return
+    const m = metricsRef.current
+    const p = latest.current
+    const rect = container.getBoundingClientRect()
+
+    if (it.type === 'drag') {
+      const left = it.clientX - rect.left - it.grabX + p.offsetX
+      const top = it.clientY - rect.top - it.grabY + p.offsetY
+      if (it.el) it.el.style.transform = translate(left, top)
+
+      const overZone = isOverRemoveZone(it.clientX, it.clientY)
+      if (overZone !== it.overTrash) {
+        it.overTrash = overZone
+        setOverTrash(overZone)
+        const external = p.removeZoneRef?.current
+        if (external) external.toggleAttribute('data-gs-over', overZone)
+        if (overZone) {
+          const without = it.base.filter((n) => n.i !== it.id)
+          const next = p.sticky ? compactUp(without, p.cols) : without
+          it.preview = next
+          it.targetKey = ''
+          setPreview(next)
+        }
+      }
+
+      if (!overZone) {
+        const x = clamp(Math.round((left - m.padX) / (m.colWidth + m.marginX)), 0, Math.max(0, p.cols - it.orig.w))
+        const y = Math.max(0, Math.round((top - m.padY) / (m.rowHeight + m.marginY)))
+        applyCandidate(it, { ...it.orig, x, y })
+      }
+    } else {
+      const o = it.orig
+      const dx = it.clientX - it.startX
+      const dy = it.clientY - it.startY
+      const left0 = slotLeft(m, o.x)
+      const top0 = slotTop(m, o.y)
+      const w0 = slotWidth(m, o.w)
+      const h0 = slotHeight(m, o.h)
+      const maxRight = m.width - m.padX
+      let left = left0
+      let top = top0
+      let width = w0
+      let height = h0
+
+      if (it.corner.includes('e')) width = clamp(w0 + dx, m.colWidth, maxRight - left0)
+      if (it.corner.includes('w')) {
+        width = clamp(w0 - dx, m.colWidth, left0 + w0 - m.padX)
+        left = left0 + w0 - width
+      }
+      if (it.corner.includes('s')) height = Math.max(m.rowHeight, h0 + dy)
+      if (it.corner.includes('n')) {
+        height = clamp(h0 - dy, m.rowHeight, top0 + h0 - m.padY)
+        top = top0 + h0 - height
+      }
+
+      if (it.el) {
+        it.el.style.transform = translate(left, top)
+        it.el.style.width = `${width}px`
+        it.el.style.height = `${height}px`
+      }
+
+      const w = clamp(Math.round((width + m.marginX) / (m.colWidth + m.marginX)), 1, p.cols)
+      const h = Math.max(1, Math.round((height + m.marginY) / (m.rowHeight + m.marginY)))
+      const x = it.corner.includes('w') ? clamp(o.x + o.w - w, 0, p.cols - w) : clamp(o.x, 0, p.cols - w)
+      const y = it.corner.includes('n') ? Math.max(0, o.y + o.h - h) : o.y
+      applyCandidate(it, { ...o, x, y, w, h })
+    }
+
+    if (autoScroll(it)) rafRef.current = requestAnimationFrame(tick)
+  }, [applyCandidate, autoScroll, isOverRemoveZone])
+
+  const schedule = useCallback(() => {
+    if (!rafRef.current) rafRef.current = requestAnimationFrame(tick)
+  }, [tick])
+
+  /** Animate an element from wherever it is to its slot, then release it. */
+  const settle = useCallback((id: string, el: HTMLElement | null, node: GridItem | undefined, animate: boolean) => {
+    const m = metricsRef.current
+    const p = latest.current
+    if (el && node) {
+      const ms = animate ? p.duration : 0
+      el.style.transition = ms > 0
+        ? `transform ${ms}ms ${p.easing}, width ${ms}ms ${p.easing}, height ${ms}ms ${p.easing}, scale 180ms ease`
+        : 'none'
+      el.style.transform = translate(slotLeft(m, node.x), slotTop(m, node.y))
+      el.style.width = `${slotWidth(m, node.w)}px`
+      el.style.height = `${slotHeight(m, node.h)}px`
+    }
+    window.clearTimeout(settleTimerRef.current)
+    setSettlingId(id)
+    settleTimerRef.current = window.setTimeout(() => setSettlingId(null), (animate ? p.duration : 0) + 60)
+  }, [])
+
+  const finishInteraction = useCallback((cancelled: boolean) => {
+    const it = interactionRef.current
+    listenersRef.current?.()
+    listenersRef.current = null
+    if (rafRef.current) {
+      cancelAnimationFrame(rafRef.current)
+      rafRef.current = 0
+    }
+    if (!it) return
+    interactionRef.current = null
+    document.body.style.removeProperty('user-select')
+    document.body.style.removeProperty('-webkit-user-select')
+    latest.current.removeZoneRef?.current?.removeAttribute('data-gs-over')
+
+    if (!it.started) return
+
+    // Bring the preview up to date with the final pointer position.
+    if (!cancelled) {
+      interactionRef.current = it
+      tick()
+      interactionRef.current = null
+      cancelAnimationFrame(rafRef.current)
+      rafRef.current = 0
+    }
+
+    const p = latest.current
+
+    if (!cancelled && it.overTrash) {
+      const data = itemData(it.id)
+      const remaining = it.preview
+      const commitRemoval = () => {
+        setRemovingId(null)
+        setActive(null)
+        setPreview(null)
+        setOverTrash(false)
+        const keep = p.onRemove?.(data) === false
+        if (keep) {
+          settle(it.id, it.el, it.base.find((n) => n.i === it.id), true)
+          return
+        }
+        commitLayout(remaining)
+        p.onDragStop?.(data, remaining)
+      }
+      setRemovingId(it.id)
+      const anim = it.el?.animate && p.duration > 0
+        ? it.el.animate(
+          [{ opacity: 1, scale: '1' }, { opacity: 0, scale: '0.85' }],
+          { duration: Math.max(120, p.duration * 0.6), easing: 'ease-in', fill: 'forwards' },
+        )
+        : null
+      if (anim) anim.finished.then(commitRemoval, commitRemoval)
+      else commitRemoval()
       return
     }
 
-    const currentLayout = grid.layout
-    const ids = unionIds(currentLayout, committed)
-    const firstRects = measureRects(ids)
+    const final = cancelled ? it.base : it.preview
+    const node = final.find((n) => n.i === it.id)
+    settle(it.id, it.el, node, cancelled || p.animateOnDrop)
+    setActive(null)
+    setPreview(null)
+    setOverTrash(false)
+    if (!cancelled) commitLayout(final)
+    p.onDragStop?.(itemData(it.id), cancelled ? it.base : final)
+  }, [commitLayout, itemData, settle, tick])
 
-    setPreviewCommittedLayout(committed)
-    setPreviewMode(PreviewMode.Live)
-    lastCommittedLayoutRef.current = committed
-    lastCommittedSignatureRef.current = committedSignature
-    lastAppliedSignatureRef.current = committedSignature
+  const startInteraction = useCallback((it: Interaction) => {
+    it.started = true
+    it.scrollParent = findScrollParent(containerRef.current)
+    document.getSelection?.()?.removeAllRanges()
+    document.body.style.setProperty('user-select', 'none')
+    document.body.style.setProperty('-webkit-user-select', 'none')
+    window.clearTimeout(settleTimerRef.current)
+    setSettlingId(null)
+    if (it.el) it.el.style.transition = 'none'
+    setActive({ id: it.id, type: it.type })
+    setPreview(it.base)
+    latest.current.onDragStart?.(itemData(it.id))
+  }, [itemData])
 
-    const raf1 = requestAnimationFrame(() => {
-      const raf2 = requestAnimationFrame(() => {
-        const lastRects = measureRects(ids)
-        const draggedId = grid.overlay?.i ?? null
+  const beginInteraction = useCallback((
+    type: 'drag' | 'resize',
+    node: GridItem,
+    e: ReactPointerEvent,
+    corner: Corner,
+  ) => {
+    const container = containerRef.current
+    if (!container || interactionRef.current) return
+    const m = metricsRef.current
+    const rect = container.getBoundingClientRect()
+    const left = slotLeft(m, node.x)
+    const top = slotTop(m, node.y)
+    const anchor = latest.current.overlayAnchor
 
-        if (draggedId) {
-          delete firstRects[draggedId]
-          delete lastRects[draggedId]
-        }
-
-        // Ignore tiny deltas to suppress jitter near collision boundaries.
-        const stableIds = Object.keys(lastRects).filter((id) => {
-          const a = firstRects[id]
-          const b = lastRects[id]
-          if (!a || !b) return false
-          return Math.hypot(a.left - b.left, a.top - b.top) >= JITTER_THRESHOLD_PX || Math.abs(a.width - b.width) >= 1 || Math.abs(a.height - b.height) >= 1
-        })
-
-        if (stableIds.length) {
-          const filteredFirst: Record<string, Rect> = {}
-          const filteredLast: Record<string, Rect> = {}
-          stableIds.forEach((id) => {
-            filteredFirst[id] = firstRects[id]
-            filteredLast[id] = lastRects[id]
-          })
-
-          const softMap = computeSoftDisplacement(filteredFirst, filteredLast, draggedId)
-          const delayMap: Record<string, number> = {}
-          Object.entries(softMap).forEach(([id, motion]) => {
-            delayMap[id] = motion.delay
-          })
-
-          playFLIP(filteredFirst, filteredLast, {
-            duration: animation?.duration ?? DEFAULT_BASE_DURATION,
-            easing: animation?.easing ?? DEFAULT_EASING,
-            delayMap,
-          })
-
-          if (enableRollOnPush) {
-            const rollMap = computeRollMap(currentLayout, committed, draggedId)
-            Object.entries(rollMap).forEach(([id, payload]) => {
-              const el = itemInnerRefs.current[id]
-              if (!el) return
-              const rotateStr = payload.axis === 'y' ? `rotateX(${payload.angle}deg)` : `rotateY(${payload.angle}deg)`
-              el.style.transition = `transform ${rollDuration}ms cubic-bezier(.2,.9,.25,1) ${payload.delay}ms`
-              el.style.transform = rotateStr
-              el.style.transformOrigin = '50% 50%'
-              const tid = window.setTimeout(() => {
-                try {
-                  el.style.transition = ''
-                  el.style.transform = ''
-                  el.style.transformOrigin = ''
-                } catch {
-                  // noop
-                }
-              }, rollDuration + payload.delay + 40)
-              animCleanupRef.current[`roll-${id}`] = () => clearTimeout(tid)
-            })
-          }
-        }
-      })
-      pendingRafRef.current.push(raf2)
-    })
-    pendingRafRef.current.push(raf1)
-
-    return () => {
-      // keep current preview state until the next frame; clear only when replaced by a new commit.
+    let grabX = e.clientX - rect.left - left
+    let grabY = e.clientY - rect.top - top
+    if (anchor === overlayAnchorType.center) {
+      grabX = slotWidth(m, node.w) / 2
+      grabY = slotHeight(m, node.h) / 2
+    } else if (anchor === overlayAnchorType.pointer) {
+      grabX = 0
+      grabY = 0
     }
-  }, [
-    animation?.duration,
-    animation?.easing,
-    computeRollMap,
-    computeSoftDisplacement,
-    enableRollOnPush,
-    grid.layout,
-    grid.overlay?.committedLayout,
-    grid.overlay?.i,
-    measureRects,
-    playFLIP,
-  ])
 
-  /**
-   * Escape key should revert the in-flight interaction.
-   */
-  useEffect(() => {
+    const it: Interaction = {
+      type,
+      id: node.i,
+      pointerId: e.pointerId,
+      started: false,
+      startX: e.clientX,
+      startY: e.clientY,
+      clientX: e.clientX,
+      clientY: e.clientY,
+      grabX,
+      grabY,
+      corner,
+      orig: { ...node },
+      el: elementsRef.current.get(node.i) ?? null,
+      base: layoutRef.current,
+      preview: layoutRef.current,
+      targetKey: `${node.x},${node.y},${node.w},${node.h}`,
+      overTrash: false,
+      scrollParent: null,
+    }
+    interactionRef.current = it
+
+    const onMove = (ev: PointerEvent) => {
+      const current = interactionRef.current
+      if (!current || ev.pointerId !== current.pointerId) return
+      current.clientX = ev.clientX
+      current.clientY = ev.clientY
+      if (!current.started) {
+        const distance = Math.hypot(ev.clientX - current.startX, ev.clientY - current.startY)
+        if (current.type === 'drag' && distance < ACTIVATION_DISTANCE) return
+        startInteraction(current)
+      }
+      if (ev.cancelable) ev.preventDefault()
+      schedule()
+    }
+    const onUp = (ev: PointerEvent) => {
+      if (ev.pointerId !== interactionRef.current?.pointerId) return
+      finishInteraction(false)
+    }
+    const onCancel = (ev: PointerEvent) => {
+      if (ev.pointerId !== interactionRef.current?.pointerId) return
+      finishInteraction(true)
+    }
     const onKey = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') handlePointerCancel()
+      if (ev.key === 'Escape') finishInteraction(true)
     }
-    globalThis.addEventListener('keydown', onKey)
-    return () => globalThis.removeEventListener('keydown', onKey)
-  }, [handlePointerCancel])
+    const onBlur = () => finishInteraction(true)
 
-  /**
-   * Keep cleanup on unmount to avoid stray inline transforms.
-   */
-  useEffect(() => {
-    return () => {
-      clearMotionArtifacts()
-      flushCleanup(animCleanupRef.current)
-      if (resizeObserverRef.current) {
-        try {
-          resizeObserverRef.current.disconnect()
-        } catch {
-          // noop
-        }
-        resizeObserverRef.current = null
+    window.addEventListener('pointermove', onMove, { passive: false })
+    window.addEventListener('pointerup', onUp)
+    window.addEventListener('pointercancel', onCancel)
+    window.addEventListener('keydown', onKey)
+    window.addEventListener('blur', onBlur)
+    listenersRef.current = () => {
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onUp)
+      window.removeEventListener('pointercancel', onCancel)
+      window.removeEventListener('keydown', onKey)
+      window.removeEventListener('blur', onBlur)
+    }
+
+    if (type === 'resize') startInteraction(it)
+  }, [finishInteraction, schedule, startInteraction])
+
+  // Stop everything on unmount.
+  useEffect(() => () => {
+    listenersRef.current?.()
+    cancelAnimationFrame(rafRef.current)
+    window.clearTimeout(settleTimerRef.current)
+    if (interactionRef.current) {
+      document.body.style.removeProperty('user-select')
+      document.body.style.removeProperty('-webkit-user-select')
+    }
+  }, [])
+
+  // ── Stable handlers (one per grid, not per item) ─────────────────────────
+
+  const handleItemPointerDown = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!isDraggable || e.button !== 0 || interactionRef.current) return
+    const target = e.target as HTMLElement | null
+    if (target?.closest('[data-resize-handle]') || target?.closest(NO_DRAG_SELECTOR)) return
+    const id = e.currentTarget.dataset.gridId
+    const node = layoutRef.current.find((n) => n.i === id)
+    if (!node || node.static) return
+    beginInteraction('drag', node, e, 'se')
+  }, [beginInteraction, isDraggable])
+
+  const handleResizePointerDown = useCallback((e: React.PointerEvent, corner: Corner) => {
+    if (!isResizable || e.button !== 0) return
+    e.stopPropagation()
+    if (interactionRef.current) return
+    const host = (e.currentTarget as HTMLElement).closest('[data-grid-id]') as HTMLElement | null
+    const node = layoutRef.current.find((n) => n.i === host?.dataset.gridId)
+    if (!node || node.static) return
+    beginInteraction('resize', node, e as ReactPointerEvent, corner)
+  }, [beginInteraction, isResizable])
+
+  const getRefCallback = useCallback((id: string) => {
+    const cache = refCallbacksRef.current
+    let cb = cache.get(id)
+    if (!cb) {
+      cb = (el: HTMLDivElement | null) => {
+        if (el) elementsRef.current.set(id, el)
+        else elementsRef.current.delete(id)
       }
+      cache.set(id, cb)
     }
-  }, [clearMotionArtifacts])
+    return cb
+  }, [])
 
-  const layoutForMetrics = previewCommittedLayout ?? grid.layout
-  const highestRow = Math.max(1, ...layoutForMetrics.map((l) => safeNumber(l.y) + safeNumber(l.h)))
-  const gridHeight = Math.max(200, (safeNumber(rowHeight, 30) + safeNumber(margin?.[1], 0)) * highestRow + 40)
-  const gridClassName = `${styles.grid} ${grid.overlay ? styles.gridDragging : ''}`
-  const containerClassName = `${styles.container} ${showGrid ? styles.showGrid : ''}`
+  // ── Render data ──────────────────────────────────────────────────────────
 
-  const draggedNodeId = grid.overlay?.i ?? null
-  const draggedItemData = useMemo(
-    () => items.find((it) => it.id === draggedNodeId) || null,
-    [draggedNodeId, items],
+  const itemsById = useMemo(() => {
+    const map = new Map<string, GridItem>()
+    for (const it of items as GridItem[]) map.set(itemId(it), it)
+    return map
+  }, [items])
+
+  const display = preview ?? layout
+  const displayById = useMemo(() => new Map(display.map((n) => [n.i, n])), [display])
+  const activeId = active?.id ?? null
+  const activeType = active?.type ?? null
+  const target = activeId && !overTrash ? displayById.get(activeId) ?? null : null
+
+  const rows = display.reduce((max, n) => Math.max(max, n.y + n.h), 0)
+  const gridHeight = Math.max(
+    MIN_GRID_HEIGHT,
+    padY * 2 + rows * (safeRowHeight + marginY) - (rows > 0 ? marginY : 0),
   )
 
-  const currentRollMap = useMemo<Record<string, { deltaRows: number; angle: number; delay: number; axis: 'x' | 'y' }>>(() => {
-    if (!enableRollOnPush || !previewCommittedLayout || !draggedNodeId) return {}
-    return computeRollMap(grid.layout, previewCommittedLayout, String(draggedNodeId))
-  }, [computeRollMap, draggedNodeId, enableRollOnPush, grid.layout, previewCommittedLayout])
+  const moveTransition = duration > 0
+    ? `transform ${duration}ms ${easing}, width ${duration}ms ${easing}, height ${duration}ms ${easing}, scale 180ms ease`
+    : 'none'
 
-  const visibleItems = useMemo<Array<{
-    node: GridItem
-    ItemComp: any
-    itemData: any
-    isBeingDragged: boolean
-    style: StyleResult
-    className: string
-  }>>(() => {
-    return grid.layout.map((node) => {
-      // Usar pxHelpersRef en lugar de getPxHelpers() para evitar clientWidth en cada render
-      const px = pxHelpersRef.current ?? getPxHelpers()
-      const isBeingDragged = draggedNodeId === node.i
-      const ItemComp = componentMap[node.i] || null
-      const itemData = items.find((it) => it.id === node.i) || {}
-
-      let style = posToStyle(node)
-      const classNames = [
-        styles.gridItem,
-        node.static ? styles.static : '',
-        isBeingDragged ? styles.draggingItem : '',
-        lastDropId === node.i ? styles.dropSuccess : '',
-      ]
-
-      if (previewCommittedLayout && previewMode === PreviewMode.Live && !isBeingDragged) {
-        style = previewStyleFor(node, px, previewCommittedLayout)
-        classNames.push(styles.previewMoving)
-      } else if (previewMode === PreviewMode.Reverting && previewCommittedLayout && !isBeingDragged) {
-        classNames.push(styles.previewReverting)
-      }
-
-      const roll = currentRollMap[node.i]
-      if (roll && !isBeingDragged) {
-        style = {
-          ...style,
-          transform: `${style.transform} ${roll.axis === 'y' ? `rotateX(${roll.angle}deg)` : `rotateY(${roll.angle}deg)`}`,
-          transition: `${style.transition}, transform ${rollDuration}ms cubic-bezier(.2,.9,.25,1) ${roll.delay}ms`,
-          willChange: 'transform, width, height',
-        }
-      }
-
-      return {
-        node,
-        ItemComp,
-        itemData,
-        isBeingDragged,
-        style,
-        className: classNames.filter(Boolean).join(' '),
-      }
-    })
-  }, [
-    componentMap,
-    currentRollMap,
-    draggedNodeId,
-    items,
-    lastDropId,
-    posToStyle,
-    previewCommittedLayout,
-    previewMode,
-    previewStyleFor,
-    rollDuration,
-    getPxHelpers,
-    grid.layout,
-    containerVersion,
-  ])
-
-  // ─── Stable ref callback factory ──────────────────────────────────────────
-  // Avoids creating a new function per item per render for the inner ref.
-  const getItemRefCallback = useCallback(
-    (nodeId: string) => (el: HTMLElement | null) => {
-      if (el) itemInnerRefs.current[nodeId] = el
-      else delete itemInnerRefs.current[nodeId]
-    },
-    [],
-  )
-
-  // ─── Stable per-item ref callbacks (memoized map) ───────────────────────
-  const itemRefCallbacks = useMemo(() => {
-    const map: Record<string, (el: HTMLElement | null) => void> = {}
-    grid.layout.forEach((node) => {
-      map[node.i] = getItemRefCallback(node.i)
-    })
-    return map
-  }, [grid.layout, getItemRefCallback])
-
-  // ─── Stable per-item pointerDown callbacks ──────────────────────────────
-  const itemPointerDownCallbacks = useMemo(() => {
-    const map: Record<string, (e: ReactPointerEvent<HTMLDivElement>) => void> = {}
-    grid.layout.forEach((node) => {
-      map[node.i] = (e: ReactPointerEvent<HTMLDivElement>) => {
-        if (!isDraggable || node.static) return
-        if ((e.target as HTMLElement | null)?.closest('[data-resize-handle]')) return
-        updatePointerMotion(e as ReactPointerEvent<HTMLElement>)
-        handleHeaderPointerDown(e, node)
-      }
-    })
-    return map
-  }, [grid.layout, isDraggable, updatePointerMotion, handleHeaderPointerDown])
-
-  // ─── Stable per-item resize pointerDown callbacks ───────────────────────
-  const itemResizeCallbacks = useMemo(() => {
-    const map: Record<string, (e: React.PointerEvent, corner: Corner) => void> = {}
-    grid.layout.forEach((node) => {
-      map[node.i] = (e: React.PointerEvent, corner: Corner) => {
-        updatePointerMotion(e as ReactPointerEvent<HTMLElement>)
-        handleResizePointerDown(e as ReactPointerEvent<HTMLDivElement>, node, corner)
-      }
-    })
-    return map
-  }, [grid.layout, updatePointerMotion, handleResizePointerDown])
+  const measured = containerWidth > 0
 
   return (
     <div
-      className={containerClassName}
       ref={containerRef}
-      onPointerMove={handlePointerMove}
-      onPointerUp={handlePointerUp}
-      onPointerCancel={handlePointerCancel}
-      onLostPointerCapture={handlePointerCancel}
-      onContextMenu={(e) => {
-        e.preventDefault()
-      }}
-      data-container-version={containerVersion}
+      className={[
+        styles.container,
+        showGrid ? styles.showGrid : '',
+        activeId ? styles.interacting : '',
+      ].filter(Boolean).join(' ')}
+      data-drag-mode={dragMode}
     >
-      <div className={gridClassName} style={{ height: gridHeight, transition: 'height 0.3s ease-out' }}>
-        {visibleItems.map(({ node, ItemComp, itemData, isBeingDragged, style, className }) => (
-          <GridItemNode
-            key={node.i}
-            nodeId={node.i}
-            style={style}
-            className={className}
-            radio={radio}
-            isBeingDragged={isBeingDragged}
-            isDraggable={isDraggable}
-            isResizable={isResizable}
-            isStatic={!!node.static}
-            ItemComp={ItemComp}
-            componentProps={itemData.component || EMPTY_PROPS}
-            onPointerDown={itemPointerDownCallbacks[node.i]}
-            onResizePointerDown={itemResizeCallbacks[node.i]}
-            itemInnerRefCb={itemRefCallbacks[node.i]}
+      <div
+        className={styles.grid}
+        style={{ height: gridHeight, transition: duration > 0 ? `height ${duration}ms ${easing}` : 'none' }}
+      >
+        {target && (
+          <div
+            className={styles.placeholder}
+            aria-hidden="true"
+            data-drop-indicator
+            style={{
+              transform: translate(slotLeft(metrics, target.x), slotTop(metrics, target.y)),
+              width: slotWidth(metrics, target.w),
+              height: slotHeight(metrics, target.h),
+              borderRadius: radio,
+              transition: moveTransition,
+            }}
           />
-        ))}
+        )}
+
+        {measured && layout.map((node) => {
+          const id = node.i
+          const isActive = id === activeId
+          const box = (isActive ? null : displayById.get(id)) ?? node
+          const data = itemsById.get(id)
+          const isDragging = isActive && activeType === 'drag'
+          const className = [
+            styles.gridItem,
+            node.static ? styles.static : '',
+            isDragging ? styles.dragging : '',
+            isActive && activeType === 'resize' ? styles.resizing : '',
+            isDragging && overTrash ? styles.overTrash : '',
+            id === settlingId ? styles.settling : '',
+            id === removingId ? styles.removing : '',
+            isDraggable && !node.static ? styles.draggable : '',
+          ].filter(Boolean).join(' ')
+
+          return (
+            <GridItemNode
+              key={id}
+              nodeId={id}
+              left={slotLeft(metrics, box.x)}
+              top={slotTop(metrics, box.y)}
+              width={slotWidth(metrics, box.w)}
+              height={slotHeight(metrics, box.h)}
+              transition={isActive ? 'none' : moveTransition}
+              className={className}
+              radio={radio}
+              isStatic={!!node.static}
+              isResizable={isResizable}
+              ItemComp={(componentMap[id] as React.ComponentType<any> | undefined) ?? null}
+              componentProps={data?.component ?? EMPTY_PROPS}
+              title={data?.title ?? id}
+              onPointerDown={handleItemPointerDown}
+              onResizePointerDown={handleResizePointerDown}
+              registerRef={getRefCallback(id)}
+            />
+          )
+        })}
       </div>
 
-      {grid.overlay?.targetGrid && (
-        <DropIndicator
-          target={grid.overlay.targetGrid}
-          pxHelpers={getPxHelpers()}
-          animation={animation}
-          radio={radio}
-        />
+      {removable && (
+        <div
+          ref={trashRef}
+          role="region"
+          aria-label={typeof removeZoneLabel === 'string' ? removeZoneLabel : 'Remove zone'}
+          aria-hidden={activeType !== 'drag'}
+          className={[
+            styles.trash,
+            activeType === 'drag' ? styles.trashVisible : '',
+            overTrash ? styles.trashActive : '',
+          ].filter(Boolean).join(' ')}
+          data-gs-trash
+        >
+          <svg className={styles.trashIcon} viewBox="0 0 24 24" width="34" height="34" aria-hidden="true">
+            <path
+              d="M4 7h16M10 11v6M14 11v6M5 7l1 12a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2l1-12M9 7V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v3"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.8"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </svg>
+          <span>{removeZoneLabel}</span>
+        </div>
       )}
-
-      <DragLayer overlay={grid.overlay as Overlay} animation={animation}>
-        {draggedNodeId && (() => {
-          const Comp = componentMap[draggedNodeId] as React.ComponentType<any> | null || null
-          const data = draggedItemData?.component || {}
-          if (!Comp) {
-            return (
-              <div style={{ width: '100%', height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                {draggedItemData?.title || draggedNodeId}
-              </div>
-            )
-          }
-          return (
-            <div style={{ width: '100%', height: '100%' }}>
-              <Comp {...data} />
-            </div>
-          )
-        })()}
-      </DragLayer>
     </div>
   )
-}
-
-GridStack.defaultProps = {
-  items: [],
-  cols: 12,
-  rowHeight: 30,
-  margin: [20, 20],
-  containerPadding: [10, 10],
-  isDraggable: true,
-  isResizable: true,
-  preventCollision: true,
-  onLayoutChange: () => { },
-  componentMap: {},
-  dragMode: 'overlay',
-  collisionMode: 'push',
-  animation: { duration: 260, easing: 'cubic-bezier(.2,.9,.25,1)' },
-  dragThrottleMs: 0,
-  allowOverlapDuringDrag: false,
-  animateOnDrop: true,
-  overlayAnchor: 'grab',
-  snapEnabled: true,
-  snapThreshold: 12,
-  showGrid: false,
-  enableRollOnPush: false,
-  rollAngleMax: 20,
-  rollDuration: 320,
-  rollStagger: 30,
 }

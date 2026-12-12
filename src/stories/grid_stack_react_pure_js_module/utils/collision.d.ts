@@ -15,6 +15,8 @@ interface ResolveCollisionOpts {
   reflow?: boolean;
   reflowSymmetry?: boolean;
   sticky?: boolean;
+  /** Let a collided item rise into the space the moving item left above it. Default true. */
+  swapUp?: boolean;
   [key: string]: unknown;
 }
 
@@ -32,6 +34,12 @@ export function findPlacementBFS(
 ): GridItem | null;
 
 export function compactUp(layout: GridItem[], cols?: number): GridItem[];
+
+export function normalizeLayout(
+  layout: Partial<GridItem>[],
+  cols?: number,
+  opts?: { sticky?: boolean }
+): GridItem[];
 
 export function getCollidingNodes(
   layout: GridItem[],
