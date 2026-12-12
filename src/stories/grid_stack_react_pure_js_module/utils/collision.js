@@ -1,12 +1,8 @@
 // FILE: src/utils/collision.js
-// GridStack.js-inspired collision engine.
-// Philosophy: push-down only, single-pass BFS, compact-up gravity, deterministic.
-import {
-  cloneLayout,
-  dedupeLayoutById,
-  normalizeNode,
-  rectsCollide,
-} from './grid-utils';
+// Collision engine: deterministic sorted sweep (push down), gravity compaction
+// and swap. Every resolution starts from the committed layout, so the result
+// never depends on the path the pointer took to reach a cell.
+import { normalizeNode } from './grid-utils';
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
@@ -17,139 +13,155 @@ const toNumber = (value, fallback = 0) => {
   return Number.isFinite(n) ? n : fallback;
 };
 
-const cloneNode = (node) => ({ ...normalizeNode(node) });
-
 /**
  * AABB overlap test (strict — touching edges is NOT a collision).
  */
-const hasAabbCollision = (a, b) => {
-  if (!a || !b) return false;
-  return !(
-    a.x + a.w <= b.x ||
-    b.x + b.w <= a.x ||
-    a.y + a.h <= b.y ||
-    b.y + b.h <= a.y
-  );
+const overlaps = (a, b) =>
+  a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+
+const byRowThenCol = (a, b) => (a.y - b.y) || (a.x - b.x);
+
+/**
+ * Normalize a node and keep it inside the horizontal bounds of the grid.
+ */
+const boundedNode = (raw, cols) => {
+  const node = normalizeNode(raw);
+  if (node.w > cols) node.w = cols;
+  if (node.x < 0) node.x = 0;
+  if (node.x + node.w > cols) node.x = Math.max(0, cols - node.w);
+  if (node.y < 0) node.y = 0;
+  return node;
 };
 
-const isWithinBounds = (node, cols) => {
-  if (!node) return false;
-  return node.x >= 0 && node.y >= 0 && node.w > 0 && node.h > 0 && node.x + node.w <= cols;
+const collidesWithAny = (list, candidate, excludeId) => {
+  for (let i = 0; i < list.length; i += 1) {
+    const item = list[i];
+    if (item.i !== excludeId && overlaps(item, candidate)) return true;
+  }
+  return false;
 };
-
-const collidesWithLayout = (layout, candidate, excludeId) =>
-  layout.some((item) => getNodeId(item) !== excludeId && hasAabbCollision(item, candidate));
 
 /**
  * Get all nodes colliding with `node`, excluding `excludeId`.
  */
 export const getCollidingNodes = (layout = [], node, excludeId) =>
-  (layout || []).filter((l) => getNodeId(l) !== excludeId && hasAabbCollision(l, node));
-
-// ─── Core: Push-Down Resolution (GridStack.js style) ────────────────────────
+  (layout || []).filter((l) => getNodeId(l) !== excludeId && overlaps(l, node));
 
 /**
- * Resolves collisions by pushing affected items downward.
- * This is the core algorithm inspired by GridStack.js:
- * 1. Find items that overlap with the moved item
- * 2. Push them below the moved item (y = movedItem.y + movedItem.h)
- * 3. Recursively resolve any new collisions caused by the push
- * 4. Bounded to prevent infinite loops
- *
- * @param {Array} layout - current layout (will be mutated in-place for performance)
- * @param {Object} movedNode - the item that was moved/resized
- * @param {number} cols - grid column count
- * @param {number} maxDepth - max cascade depth
- * @returns {Array} resolved layout
+ * Lowest row at or below `node.y` where the node fits against `placed`.
+ * Each step jumps past the deepest collider, so it ends in at most
+ * `placed.length` iterations.
  */
-const pushDown = (layout, movedNode, cols, maxDepth = 20) => {
-  const result = layout.map((n) => ({ ...n }));
-  const movingId = getNodeId(movedNode);
-
-  // BFS queue: items that need their collisions resolved
-  const queue = [movingId];
-  const processed = new Set();
-  let iterations = 0;
-  const maxIterations = result.length * maxDepth;
-
-  while (queue.length > 0 && iterations < maxIterations) {
-    iterations++;
-    const currentId = queue.shift();
-    if (processed.has(currentId)) continue;
-    processed.add(currentId);
-
-    const current = result.find((n) => getNodeId(n) === currentId);
-    if (!current) continue;
-
-    // Find all items that collide with current
-    for (let i = 0; i < result.length; i++) {
-      const other = result[i];
-      if (getNodeId(other) === currentId) continue;
-      if (other.static) continue;
-
-      if (hasAabbCollision(current, other)) {
-        // Push the other item directly below current (GridStack.js behavior)
-        const newY = current.y + current.h;
-        if (newY !== other.y) {
-          result[i] = { ...other, y: newY };
-          // Queue this item to resolve its own new collisions
-          if (!processed.has(getNodeId(other))) {
-            queue.push(getNodeId(other));
-          }
-        }
+const settleDown = (placed, node) => {
+  let y = node.y;
+  for (let guard = 0; guard <= placed.length; guard += 1) {
+    let bottom = -1;
+    for (let i = 0; i < placed.length; i += 1) {
+      const p = placed[i];
+      if (p.x < node.x + node.w && node.x < p.x + p.w && p.y < y + node.h && y < p.y + p.h) {
+        if (p.y + p.h > bottom) bottom = p.y + p.h;
       }
     }
+    if (bottom < 0) break;
+    y = bottom;
   }
+  return y;
+};
 
-  return result;
+/**
+ * Sorted sweep: `anchors` never move; `movable` items keep their row when it
+ * is free and are pushed straight down otherwise. The result has no overlaps.
+ */
+const sweepDown = (anchors, movable) => {
+  const placed = anchors.slice();
+  const queue = movable.slice().sort(byRowThenCol);
+  for (let i = 0; i < queue.length; i += 1) {
+    const node = queue[i];
+    const y = settleDown(placed, node);
+    placed.push(y === node.y ? node : { ...node, y });
+  }
+  return placed;
+};
+
+/**
+ * Restore the order of `reference` (stable keys for rendering); items missing
+ * from the reference are appended.
+ */
+const inOrderOf = (reference, nodes) => {
+  const byId = new Map();
+  for (let i = 0; i < nodes.length; i += 1) byId.set(nodes[i].i, nodes[i]);
+  const out = [];
+  for (let i = 0; i < reference.length; i += 1) {
+    const id = String(getNodeId(reference[i]));
+    const found = byId.get(id);
+    if (found) {
+      out.push(found);
+      byId.delete(id);
+    }
+  }
+  byId.forEach((node) => out.push(node));
+  return out;
 };
 
 // ─── Core: Compact Up (Gravity) ─────────────────────────────────────────────
 
 /**
- * Compact layout upward: move each non-static item as high as possible
- * without overlapping another item. Simple gravity simulation.
- *
- * This replaces the complex A*-based compactUp with a straightforward
- * approach that preserves horizontal positions (GridStack.js behavior).
+ * Compact layout upward: every non-static item rises until it rests on
+ * another item or on the top edge. Horizontal positions are preserved.
  *
  * @param {Array} baseLayout
  * @param {number} cols
- * @returns {Array}
+ * @returns {Array} compacted layout, in the order of `baseLayout`
  */
 const compactUp = (baseLayout = [], cols = 12) => {
-  const layout = (baseLayout || []).map((n) => cloneNode(n));
+  const layout = (baseLayout || []).map((n) => boundedNode(n, cols));
+  const placed = layout.filter((n) => n.static);
+  const movable = layout.filter((n) => !n.static).sort(byRowThenCol);
 
-  // Sort by y ascending, then x ascending (process top items first)
-  layout.sort((a, b) => (a.y - b.y) || (a.x - b.x));
-
-  const compacted = [];
-
-  for (const node of layout) {
-    if (node.static) {
-      compacted.push({ ...node });
-      continue;
+  for (let i = 0; i < movable.length; i += 1) {
+    const node = movable[i];
+    // Highest resting row: the bottom of the deepest placed item above the node.
+    let rest = 0;
+    for (let j = 0; j < placed.length; j += 1) {
+      const p = placed[j];
+      if (p.x < node.x + node.w && node.x < p.x + p.w && p.y < node.y + node.h) {
+        if (p.y + p.h > rest) rest = p.y + p.h;
+      }
     }
-
-    const candidate = { ...node };
-
-    // Move up as far as possible without collision
-    while (candidate.y > 0) {
-      const test = { ...candidate, y: candidate.y - 1 };
-      const collides = compacted.some((placed) => hasAabbCollision(test, placed));
-      if (collides) break;
-      candidate.y = test.y;
-    }
-
-    compacted.push(candidate);
+    const y = settleDown(placed, { ...node, y: rest });
+    placed.push(y === node.y ? node : { ...node, y });
   }
 
-  // Return in original id order for stability
-  const byId = new Map(compacted.map((n) => [getNodeId(n), n]));
-  return baseLayout.map((orig) => {
-    const found = byId.get(getNodeId(orig));
-    return found ? { ...found } : cloneNode(orig);
-  });
+  return inOrderOf(baseLayout, placed);
+};
+
+/**
+ * Make a layout valid: clamp to the grid, remove duplicates and overlaps
+ * (statics win, then top-left items) and optionally compact it.
+ *
+ * @param {Array} layout
+ * @param {number} cols
+ * @param {{ sticky?: boolean }} [opts]
+ * @returns {Array} normalized layout, in the order of `layout`
+ */
+export const normalizeLayout = (layout = [], cols = 12, opts = {}) => {
+  const seen = new Set();
+  const nodes = [];
+  for (let i = 0; i < (layout || []).length; i += 1) {
+    const node = boundedNode(layout[i], cols);
+    if (seen.has(node.i)) continue;
+    seen.add(node.i);
+    nodes.push(node);
+  }
+
+  // Statics keep their cells; only an invalid input with overlapping statics
+  // moves one of them down.
+  const resolved = sweepDown(
+    sweepDown([], nodes.filter((n) => n.static)),
+    nodes.filter((n) => !n.static),
+  );
+  const ordered = inOrderOf(nodes, resolved);
+  return opts.sticky ? compactUp(ordered, cols) : ordered;
 };
 
 // ─── Core: Swap Resolution ──────────────────────────────────────────────────
@@ -158,44 +170,30 @@ const compactUp = (baseLayout = [], cols = 12) => {
  * Attempt to swap two items' positions.
  * Only works when both items fit in each other's position.
  */
-const trySwap = (layout, movingNode, target, cols) => {
-  const moving = normalizeNode(movingNode);
-  const tgt = normalizeNode(target);
+const trySwap = (others, moving, origin, target, cols) => {
+  if (!origin || target.static) return null;
 
-  if (moving.i === tgt.i) return null;
+  const targetAtOrigin = { ...target, x: origin.x, y: origin.y };
+  if (targetAtOrigin.x + targetAtOrigin.w > cols) return null;
+  if (overlaps(targetAtOrigin, moving)) return null;
 
-  // Can they swap positions?
-  const movingAtTarget = { ...moving, x: tgt.x, y: tgt.y };
-  const targetAtMoving = { ...tgt, x: moving.x, y: moving.y };
+  const rest = others.filter((n) => n.i !== target.i);
+  if (collidesWithAny(rest, moving) || collidesWithAny(rest, targetAtOrigin)) return null;
 
-  if (!isWithinBounds(movingAtTarget, cols) || !isWithinBounds(targetAtMoving, cols)) {
-    return null;
-  }
-
-  // Check that the swap doesn't collide with other items
-  const others = layout
-    .map((n) => cloneNode(n))
-    .filter((n) => getNodeId(n) !== moving.i && getNodeId(n) !== tgt.i);
-
-  const movingCollides = others.some((n) => hasAabbCollision(n, movingAtTarget));
-  const targetCollides = others.some((n) => hasAabbCollision(n, targetAtMoving));
-
-  if (movingCollides || targetCollides) return null;
-
-  return dedupeLayoutById([...others, movingAtTarget, targetAtMoving]);
+  return [...rest, targetAtOrigin, moving];
 };
 
-// ─── Core: Placement Search (BFS) ──────────────────────────────────────────
+// ─── Core: Placement Search ────────────────────────────────────────────────
 
 /**
- * Find a valid placement for a node using simple BFS.
- * Scans positions in order: same row left-to-right, then next row, etc.
- * Returns null if no placement found within reasonable bounds.
+ * Find a valid placement for a node. Tries the requested position first,
+ * then scans rows top to bottom, columns left to right.
+ * Returns null if no placement is found within the scan limit.
  *
  * @param {Array} baseLayout
  * @param {Object} node
  * @param {number} cols
- * @param {number} maxDepth - max rows to scan below current position
+ * @param {number} maxDepth - extra rows to scan below the lowest item
  * @returns {Object|null}
  */
 export const findPlacementBFS = (baseLayout = [], node, cols, maxDepth = 8) => {
@@ -203,19 +201,17 @@ export const findPlacementBFS = (baseLayout = [], node, cols, maxDepth = 8) => {
 
   if (normNode.w > cols) return null;
 
-  // First try the requested position
-  if (!collidesWithLayout(baseLayout, normNode, normNode.i)) {
+  if (!collidesWithAny(baseLayout, normNode, normNode.i)) {
     return normNode;
   }
 
-  // Scan row by row, column by column
   const maxY = baseLayout.reduce((max, n) => Math.max(max, toNumber(n.y) + toNumber(n.h)), 0);
   const scanLimit = maxY + normNode.h + maxDepth;
 
-  for (let y = 0; y <= scanLimit; y++) {
-    for (let x = 0; x <= cols - normNode.w; x++) {
+  for (let y = 0; y <= scanLimit; y += 1) {
+    for (let x = 0; x <= cols - normNode.w; x += 1) {
       const candidate = { ...normNode, x, y };
-      if (!collidesWithLayout(baseLayout, candidate, normNode.i)) {
+      if (!collidesWithAny(baseLayout, candidate, normNode.i)) {
         return candidate;
       }
     }
@@ -227,16 +223,19 @@ export const findPlacementBFS = (baseLayout = [], node, cols, maxDepth = 8) => {
 // ─── Main Entry Point ───────────────────────────────────────────────────────
 
 /**
- * Main collision resolver.
+ * Resolve the layout that results from placing `movingNodeRaw`.
  *
- * Behavior (inspired by GridStack.js):
- * 1. No collision → insert directly
- * 2. Swap mode → attempt position swap
- * 3. Static collision → find nearest free position
- * 4. Push mode → push colliding items down, then compact up
- * 5. None mode → allow overlap or reject
+ * 1. No collision → place it.
+ * 2. `none` → overlap if allowed, otherwise reject.
+ * 3. Collision with a static item → reject (statics are never displaced).
+ * 4. `swap` → exchange positions with the collided item when both fit.
+ * 5. `push` → the collided item takes the space the moving item left free
+ *    above it when it fits there; everything else is pushed straight down.
  *
- * @param {Array} layout
+ * A rejected move returns `success: false` with the untouched layout, so the
+ * caller can keep its last valid preview.
+ *
+ * @param {Array} layout - committed layout (never mutated)
  * @param {Object} movingNodeRaw
  * @param {Object} opts
  * @returns {{ layout: Array, movedNode: Object, success: boolean, changes?: Object }}
@@ -245,111 +244,96 @@ export function resolveCollision(layout = [], movingNodeRaw, opts = {}) {
   const {
     cols = 12,
     collisionMode = 'push',
-    maxDepth = 20,
     allowOverlap = false,
-    reflow = true,
-    reflowSymmetry = true,
     sticky = false,
+    swapUp = true,
   } = opts;
 
-  const base = cloneLayout(layout || []);
-  const movingNode = normalizeNode(movingNodeRaw);
-  const movingId = getNodeId(movingNode);
-  const others = base.filter((l) => getNodeId(l) !== movingId);
+  const base = (layout || []).map((n) => boundedNode(n, cols));
+  const moving = boundedNode(movingNodeRaw, cols);
+  const origin = base.find((n) => n.i === moving.i) || null;
+  const others = base.filter((n) => n.i !== moving.i);
 
-  // 1. No collision — insert directly
-  const initialColls = getCollidingNodes(others, movingNode, movingId);
-
-  if (initialColls.length === 0) {
-    const out = dedupeLayoutById([...others, movingNode]);
-    const final = sticky ? compactUp(out, cols) : out;
-    return { layout: final, movedNode: movingNode, success: true };
-  }
-
-  // 2. None mode — allow overlap or reject
-  if (collisionMode === 'none' || collisionMode === 'disable') {
+  const finish = (nodes, movedNode, changes) => {
+    const ordered = inOrderOf(base, nodes);
+    const final = sticky ? compactUp(ordered, cols) : ordered;
     return {
-      layout: allowOverlap
-        ? dedupeLayoutById([...others, movingNode])
-        : dedupeLayoutById([...base]),
-      movedNode: movingNode,
-      success: allowOverlap,
+      layout: final,
+      movedNode: final.find((n) => n.i === moving.i) || movedNode,
+      success: true,
+      changes,
     };
-  }
-
-  // 3. Swap mode — attempt position swap with first colliding item
-  if (collisionMode === 'swap') {
-    for (const target of initialColls) {
-      if (target.static) continue;
-      const swapped = trySwap(base, movingNode, target, cols);
-      if (swapped) {
-        const final = sticky ? compactUp(swapped, cols) : swapped;
-        return { layout: final, movedNode: movingNode, success: true };
-      }
-    }
-    // If swap fails, fall through to push
-  }
-
-  // 4. Static collision — find nearest free position for moving node
-  if (initialColls.some((n) => n.static)) {
-    const placement = findPlacementBFS(others, movingNode, cols, maxDepth);
-    if (placement) {
-      const out = dedupeLayoutById([...others, placement]);
-      const final = sticky ? compactUp(out, cols) : out;
-      return { layout: final, movedNode: placement, success: true };
-    }
-    return { layout: dedupeLayoutById([...base]), movedNode: movingNode, success: false };
-  }
-
-  // 5. Push mode (default) — push colliding items down, then compact
-  if (reflow) {
-    // Insert the moving node into the layout
-    const withMoving = [...others, movingNode];
-
-    // Push down all colliding items
-    const pushed = pushDown(withMoving, movingNode, cols, maxDepth);
-
-    // Compact up to fill gaps (but don't move the active item up during drag)
-    const final = sticky ? compactUp(pushed, cols) : pushed;
-
-    // Verify success (no remaining collisions with moving node)
-    const finalMoving = final.find((n) => getNodeId(n) === movingId) || movingNode;
-    const remainingColls = final.filter(
-      (n) => getNodeId(n) !== movingId && hasAabbCollision(n, finalMoving)
-    );
-
-    if (remainingColls.length === 0) {
-      const movedIds = new Set();
-      others.forEach((orig) => {
-        const updated = final.find((n) => getNodeId(n) === getNodeId(orig));
-        if (updated && (updated.x !== orig.x || updated.y !== orig.y)) {
-          movedIds.add(getNodeId(orig));
-        }
-      });
-
-      return {
-        layout: dedupeLayoutById(final),
-        movedNode: movingNode,
-        success: true,
-        changes: { moved: Array.from(movedIds) },
-      };
-    }
-  }
-
-  // 6. Fallback: find any valid placement
-  const fallback = findPlacementBFS(others, movingNode, cols, maxDepth);
-  if (fallback) {
-    const out = dedupeLayoutById([...others, fallback]);
-    const final = sticky ? compactUp(out, cols) : out;
-    return { layout: final, movedNode: fallback, success: true, changes: { moved: [] } };
-  }
-
-  // Complete failure — return original layout
-  return {
-    layout: dedupeLayoutById([...base]),
-    movedNode: movingNode,
-    success: false,
   };
+
+  const reject = () => ({ layout: base, movedNode: origin || moving, success: false });
+
+  const colliders = others.filter((n) => overlaps(n, moving));
+
+  if (colliders.length === 0) {
+    return finish([...others, moving], moving);
+  }
+
+  if (collisionMode === 'none' || collisionMode === 'disable') {
+    return allowOverlap
+      ? { layout: inOrderOf(base, [...others, moving]), movedNode: moving, success: true }
+      : reject();
+  }
+
+  if (colliders.some((n) => n.static)) {
+    return reject();
+  }
+
+  if (collisionMode === 'swap') {
+    for (let i = 0; i < colliders.length; i += 1) {
+      const swapped = trySwap(others, moving, origin, colliders[i], cols);
+      if (swapped) return finish(swapped, moving, { moved: [colliders[i].i] });
+    }
+    // No valid swap: fall through to push.
+  }
+
+  // Push. First let each direct collider rise into free space above the
+  // moving item (the slot it just left), which reads as a natural reorder.
+  const lifted = new Map();
+  if (swapUp) {
+    const sortedColliders = colliders.slice().sort(byRowThenCol);
+    for (let i = 0; i < sortedColliders.length; i += 1) {
+      const node = sortedColliders[i];
+      const y = sticky
+        ? moving.y - node.h
+        : (origin && origin.y < node.y ? origin.y : -1);
+      if (y < 0 || y >= node.y) continue;
+
+      const candidate = { ...node, y };
+      if (overlaps(candidate, moving)) continue;
+
+      let free = true;
+      for (let j = 0; j < others.length && free; j += 1) {
+        const other = others[j];
+        if (other.i === node.i) continue;
+        if (overlaps(lifted.get(other.i) || other, candidate)) free = false;
+      }
+      if (free) lifted.set(node.i, candidate);
+    }
+  }
+
+  const anchors = [moving];
+  const movable = [];
+  for (let i = 0; i < others.length; i += 1) {
+    const node = others[i];
+    if (node.static) anchors.push(node);
+    else movable.push(lifted.get(node.i) || node);
+  }
+
+  const resolved = sweepDown(anchors, movable);
+
+  const moved = [];
+  const before = new Map(others.map((n) => [n.i, n]));
+  for (let i = 0; i < resolved.length; i += 1) {
+    const prev = before.get(resolved[i].i);
+    if (prev && (prev.x !== resolved[i].x || prev.y !== resolved[i].y)) moved.push(resolved[i].i);
+  }
+
+  return finish(resolved, moving, { moved });
 }
 
 export { compactUp };

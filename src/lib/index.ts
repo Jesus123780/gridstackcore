@@ -55,3 +55,6 @@ export type { Corner } from '../stories/grid_stack_react_pure_js_module/utils/co
 
 // Utilities
 export { getGlobalStyle } from '../../helpers/index';
+
+// Placement: finds a free slot for a new item without mutating the layout
+export { placeNewComponent } from '../stories/grid_stack_react_pure_js_module/utils/placement/placement';
