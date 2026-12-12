@@ -167,6 +167,7 @@ interface GridItemNodeProps {
   componentProps: Record<string, any>
   title: string
   showTitle: boolean
+  renderTitle?: (title: string, id: string) => React.ReactNode
   onPointerDown: (e: ReactPointerEvent<HTMLDivElement>) => void
   onResizePointerDown: (e: React.PointerEvent, corner: Corner) => void
   registerRef: (el: HTMLDivElement | null) => void
@@ -191,6 +192,10 @@ const GridItemNode = memo(function GridItemNode({
   componentProps,
   title,
   showTitle,
+<<<<<<< HEAD
+=======
+  renderTitle,
+>>>>>>> 4c68004 (feat: update GridStack to version 1.3.1 and add title rendering options)
   onPointerDown,
   onResizePointerDown,
   registerRef,
@@ -211,7 +216,13 @@ const GridItemNode = memo(function GridItemNode({
     >
       {showTitle && (
         // Floats on the top edge: it never takes height from the widget.
+<<<<<<< HEAD
         <span className={styles.title} title={title}>{title}</span>
+=======
+        <span className={styles.title} title={title}>
+          {renderTitle ? renderTitle(title, nodeId) : title}
+        </span>
+>>>>>>> 4c68004 (feat: update GridStack to version 1.3.1 and add title rendering options)
       )}
       <div className={styles.gridItemInner} style={{ borderRadius: radio }}>
         <div className={styles.content}>
@@ -272,6 +283,10 @@ export default function GridStack(props: Readonly<GridStackProps>) {
     onDragStart,
     onDragStop,
     showTitles = false,
+<<<<<<< HEAD
+=======
+    renderTitle,
+>>>>>>> 4c68004 (feat: update GridStack to version 1.3.1 and add title rendering options)
   } = props
 
   const marginX = toNumber(margin?.[0], 0)
@@ -314,6 +329,16 @@ export default function GridStack(props: Readonly<GridStackProps>) {
   const listenersRef = useRef<(() => void) | null>(null)
 
   layoutRef.current = layout
+
+  // `renderTitle` is read through a ref so an inline function does not
+  // invalidate the memoized items on every parent render.
+  const renderTitleRef = useRef(renderTitle)
+  renderTitleRef.current = renderTitle
+  const stableRenderTitle = useCallback(
+    (title: string, id: string) => renderTitleRef.current?.(title, id),
+    [],
+  )
+  const hasRenderTitle = !!renderTitle
 
   const metrics = useMemo(
     () => computeMetrics(containerWidth, cols, safeRowHeight, marginX, marginY, padX, padY),
@@ -599,6 +624,16 @@ export default function GridStack(props: Readonly<GridStackProps>) {
 
     if (!it.started) return
 
+    // The click the browser fires after the drop must not reach what is inside
+    // the widget (links, buttons): swallow it once, in the capture phase.
+    const swallowClick = (ev: Event) => {
+      ev.stopImmediatePropagation()
+      ev.preventDefault()
+      window.removeEventListener('click', swallowClick, true)
+    }
+    window.addEventListener('click', swallowClick, true)
+    window.setTimeout(() => window.removeEventListener('click', swallowClick, true), 80)
+
     // Bring the preview up to date with the final pointer position.
     if (!cancelled) {
       interactionRef.current = it
@@ -733,13 +768,19 @@ export default function GridStack(props: Readonly<GridStackProps>) {
       if (ev.key === 'Escape') finishInteraction(true)
     }
     const onBlur = () => finishInteraction(true)
+    // No text selection while a drag / resize is running.
+    const onSelectStart = (ev: Event) => {
+      if (interactionRef.current?.started) ev.preventDefault()
+    }
 
+    window.addEventListener('selectstart', onSelectStart)
     window.addEventListener('pointermove', onMove, { passive: false })
     window.addEventListener('pointerup', onUp)
     window.addEventListener('pointercancel', onCancel)
     window.addEventListener('keydown', onKey)
     window.addEventListener('blur', onBlur)
     listenersRef.current = () => {
+      window.removeEventListener('selectstart', onSelectStart)
       window.removeEventListener('pointermove', onMove)
       window.removeEventListener('pointerup', onUp)
       window.removeEventListener('pointercancel', onCancel)
@@ -782,6 +823,15 @@ export default function GridStack(props: Readonly<GridStackProps>) {
     if (!node || node.static) return
     beginInteraction('resize', node, e as ReactPointerEvent, corner)
   }, [beginInteraction, isResizable])
+
+  // Links and images start a native drag that cancels the pointer stream and
+  // navigates when dropped on the tab bar; block it unless it is intentional.
+  const handleNativeDragStart = useCallback((e: React.DragEvent) => {
+    if (!isDraggable && !isResizable) return
+    const target = e.target as HTMLElement | null
+    if (target?.closest?.('[draggable="true"]')) return
+    e.preventDefault()
+  }, [isDraggable, isResizable])
 
   const getRefCallback = useCallback((id: string) => {
     const cache = refCallbacksRef.current
@@ -831,6 +881,7 @@ export default function GridStack(props: Readonly<GridStackProps>) {
         activeId ? styles.interacting : '',
       ].filter(Boolean).join(' ')}
       data-drag-mode={dragMode}
+      onDragStart={handleNativeDragStart}
     >
       <div
         className={styles.grid}
@@ -885,6 +936,10 @@ export default function GridStack(props: Readonly<GridStackProps>) {
               componentProps={data?.component ?? EMPTY_PROPS}
               title={data?.title || id}
               showTitle={showTitles}
+<<<<<<< HEAD
+=======
+              renderTitle={hasRenderTitle ? stableRenderTitle : undefined}
+>>>>>>> 4c68004 (feat: update GridStack to version 1.3.1 and add title rendering options)
               onPointerDown={handleItemPointerDown}
               onResizePointerDown={handleResizePointerDown}
               registerRef={getRefCallback(id)}

@@ -72,6 +72,11 @@ export interface GridStackProps {
   onDragStop?: (item: GridItem, layout: Array<GridItem>) => void
   /** Shows a header with each item's `title` (falls back to its id). */
   showTitles?: boolean
+<<<<<<< HEAD
+=======
+  /** Custom title renderer (e.g. your design-system text). Receives the title and the item id. */
+  renderTitle?: (title: string, id: string) => React.ReactNode
+>>>>>>> 4c68004 (feat: update GridStack to version 1.3.1 and add title rendering options)
 }
 
 export const PreviewMode = {

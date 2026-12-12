@@ -172,9 +172,17 @@
   color: var(--color-text-gray, #64748b);
 }
 
-/* Interacting: widgets must not steal pointer events */
-.interacting .gridItem .content {
-  pointer-events: none;
+/* Interacting: nothing inside a widget can be hovered, clicked or selected */
+.interacting .gridItem .content,
+.interacting .gridItem .content * {
+  pointer-events: none !important;
+}
+
+.interacting .gridItem,
+.interacting .gridItem * {
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-user-drag: none;
 }
 
 /* Resize handles only while hovering an item */
