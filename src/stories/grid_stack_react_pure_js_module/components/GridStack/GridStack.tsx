@@ -166,6 +166,7 @@ interface GridItemNodeProps {
   ItemComp: React.ComponentType<any> | null
   componentProps: Record<string, any>
   title: string
+  showTitle: boolean
   onPointerDown: (e: ReactPointerEvent<HTMLDivElement>) => void
   onResizePointerDown: (e: React.PointerEvent, corner: Corner) => void
   registerRef: (el: HTMLDivElement | null) => void
@@ -189,6 +190,7 @@ const GridItemNode = memo(function GridItemNode({
   ItemComp,
   componentProps,
   title,
+  showTitle,
   onPointerDown,
   onResizePointerDown,
   registerRef,
@@ -207,6 +209,10 @@ const GridItemNode = memo(function GridItemNode({
         borderRadius: radio,
       }}
     >
+      {showTitle && (
+        // Floats on the top edge: it never takes height from the widget.
+        <span className={styles.title} title={title}>{title}</span>
+      )}
       <div className={styles.gridItemInner} style={{ borderRadius: radio }}>
         <div className={styles.content}>
           <MemoizedContent ItemComp={ItemComp} componentProps={componentProps} fallback={title} />
@@ -265,6 +271,7 @@ export default function GridStack(props: Readonly<GridStackProps>) {
     removeZoneRef,
     onDragStart,
     onDragStop,
+    showTitles = false,
   } = props
 
   const marginX = toNumber(margin?.[0], 0)
@@ -876,7 +883,8 @@ export default function GridStack(props: Readonly<GridStackProps>) {
               isResizable={isResizable}
               ItemComp={(componentMap[id] as React.ComponentType<any> | undefined) ?? null}
               componentProps={data?.component ?? EMPTY_PROPS}
-              title={data?.title ?? id}
+              title={data?.title || id}
+              showTitle={showTitles}
               onPointerDown={handleItemPointerDown}
               onResizePointerDown={handleResizePointerDown}
               registerRef={getRefCallback(id)}

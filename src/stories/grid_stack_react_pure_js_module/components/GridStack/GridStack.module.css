@@ -11,7 +11,8 @@
 .container {
   position: relative;
   width: 100%;
-  background: var(--color-background-white);
+  /* Transparent: the grid takes the background of the page that hosts it. */
+  background: transparent;
 
   /* Grid measurements (set from JS) */
   --gs-cell-w: 50px;
@@ -57,7 +58,8 @@
   background: var(--color-background-white);
   border: var(--border-width-xs, 1px) solid var(--color-neutral-gray, rgba(0, 0, 0, 0.06));
   box-shadow: var(--box-shadow-xs, 0 1px 4px rgba(0, 0, 0, 0.06));
-  overflow: hidden;
+  /* visible: the title legend straddles the top edge; .gridItemInner clips the widget */
+  overflow: visible;
   contain: layout style;
   backface-visibility: hidden;
   animation: gs-enter 220ms ease-out both;
@@ -128,6 +130,31 @@
     filter 180ms ease;
 }
 
+/* Optional title (showTitles): plain text just above the card.
+   Absolutely positioned, so the widget keeps its full height. It lives in the
+   vertical gap between rows: give the grid a vertical margin of at least
+   ~20px when titles are shown, so it never reaches the item above. */
+.title {
+  position: absolute;
+  top: 0;
+  left: 2px;
+  z-index: 4;
+  max-width: calc(100% - 4px);
+  padding-bottom: 4px;
+  box-sizing: border-box;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  transform: translateY(-100%);
+  font-family: var(--font-family-sans, system-ui, -apple-system, "Segoe UI", Roboto);
+  font-size: 12px;
+  font-weight: var(--font-weight-semibold, 600);
+  line-height: 14px;
+  color: var(--color-text-gray, #64748b);
+  pointer-events: none;
+  user-select: none;
+}
+
 .content {
   flex: 1;
   min-height: 0;
@@ -172,8 +199,8 @@
   z-index: 1;
   box-sizing: border-box;
   pointer-events: none;
-  background: var(--color-background-secondary-light, rgba(0, 98, 255, 0.06));
-  border: var(--border-width-lg, 2px) dashed var(--color-secondary-blue, rgba(0, 98, 255, 0.55));
+  background: var(--color-neutral-gray-silver, #c4c4c4);
+  opacity: 0.7;
   will-change: transform, width, height;
   animation: gs-fade-in 120ms ease-out both;
 }
@@ -254,13 +281,14 @@
   }
 }
 
+/* Placeholder only: ends at its resting opacity (0.7). */
 @keyframes gs-fade-in {
   from {
     opacity: 0;
   }
 
   to {
-    opacity: 1;
+    opacity: 0.7;
   }
 }
 

@@ -100,6 +100,8 @@ export interface GridStackProps {
   onDragStart?: (item: GridItem) => void;
   /** Called when a drag or resize ends, with the resulting layout. */
   onDragStop?: (item: GridItem, layout: GridItem[]) => void;
+  /** Shows a header with each item's `title` (falls back to its id). */
+  showTitles?: boolean;
 }
 
 // ─── Style Result ────────────────────────────────────────────────────────────

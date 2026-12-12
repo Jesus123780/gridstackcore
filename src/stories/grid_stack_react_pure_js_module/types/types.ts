@@ -70,6 +70,8 @@ export interface GridStackProps {
   /** Called when a drag or resize starts / ends (after the drop settles in the layout). */
   onDragStart?: (item: GridItem) => void
   onDragStop?: (item: GridItem, layout: Array<GridItem>) => void
+  /** Shows a header with each item's `title` (falls back to its id). */
+  showTitles?: boolean
 }
 
 export const PreviewMode = {
