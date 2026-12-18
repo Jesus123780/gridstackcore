@@ -192,10 +192,7 @@ const GridItemNode = memo(function GridItemNode({
   componentProps,
   title,
   showTitle,
-<<<<<<< HEAD
-=======
   renderTitle,
->>>>>>> 4c68004 (feat: update GridStack to version 1.3.1 and add title rendering options)
   onPointerDown,
   onResizePointerDown,
   registerRef,
@@ -216,13 +213,9 @@ const GridItemNode = memo(function GridItemNode({
     >
       {showTitle && (
         // Floats on the top edge: it never takes height from the widget.
-<<<<<<< HEAD
-        <span className={styles.title} title={title}>{title}</span>
-=======
         <span className={styles.title} title={title}>
           {renderTitle ? renderTitle(title, nodeId) : title}
         </span>
->>>>>>> 4c68004 (feat: update GridStack to version 1.3.1 and add title rendering options)
       )}
       <div className={styles.gridItemInner} style={{ borderRadius: radio }}>
         <div className={styles.content}>
@@ -283,10 +276,7 @@ export default function GridStack(props: Readonly<GridStackProps>) {
     onDragStart,
     onDragStop,
     showTitles = false,
-<<<<<<< HEAD
-=======
     renderTitle,
->>>>>>> 4c68004 (feat: update GridStack to version 1.3.1 and add title rendering options)
   } = props
 
   const marginX = toNumber(margin?.[0], 0)
@@ -936,10 +926,7 @@ export default function GridStack(props: Readonly<GridStackProps>) {
               componentProps={data?.component ?? EMPTY_PROPS}
               title={data?.title || id}
               showTitle={showTitles}
-<<<<<<< HEAD
-=======
               renderTitle={hasRenderTitle ? stableRenderTitle : undefined}
->>>>>>> 4c68004 (feat: update GridStack to version 1.3.1 and add title rendering options)
               onPointerDown={handleItemPointerDown}
               onResizePointerDown={handleResizePointerDown}
               registerRef={getRefCallback(id)}
